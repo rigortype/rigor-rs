@@ -5,8 +5,9 @@ use crate::ruby_prism::Node as PrismNode;
 
 use super::operand_effects;
 use super::{
-    block_param_names, constant_list_names, constant_string, span_of, Builder, Compound, HandOff,
-    HandOffArg, HandOffKind, Node, NodeId, Span, StatementsKind, UNMATCHED,
+    block_param_names, collect_recoverable_children, constant_list_names, constant_string, span_of,
+    Builder, Compound, HandOff, HandOffArg, HandOffKind, Node, NodeId, Span, StatementsKind,
+    UNMATCHED,
 };
 
 /// The array-literal operand of a splat (`SplatArity.tuple_operand`): the
@@ -241,11 +242,6 @@ impl<'src> Builder<'src> {
             // lower like any other node — a downstream rule that needs to
             // distinguish them reads `args_plain_positional` / `args_all_plain`
             // / `first_arg_nonplain`, never the lowered children.
-            // Splat operands that are array literals (or one parenthesised
-            // single-statement array literal) are exposed for typing by
-            // overload selection (`SplatArity.tuple_expansion`): the argument
-            // itself keeps the untyped recovered carrier, wrapping the lowered
-            // array literal so its subtree is lowered once.
             let prism_args: Vec<PrismNode<'_>> = call
                 .arguments()
                 .map(|a| a.arguments().iter().collect())
@@ -265,33 +261,33 @@ impl<'src> Builder<'src> {
                     splat_correspondence = false;
                 }
             }
-            let expandable_splats = splat_correspondence && !splat_array_operands.is_empty();
+            let args: Vec<NodeId> = prism_args
+                .iter()
+                .map(|arg| self.lower_typed_operand(arg))
+                .collect();
+            // Splat operands that are array literals (or one parenthesised
+            // single-statement array literal) are exposed for typing by
+            // overload selection (`SplatArity.tuple_expansion`). The argument
+            // keeps its recovered carrier; the operand array literal reuses
+            // the recovered element nodes (or lowers a subtree that recovered
+            // none), and declines when recovery flattened an element so the
+            // carrier's scope marks stay exact.
             let mut splat_operands: Vec<(usize, NodeId)> = Vec::new();
-            let args = if expandable_splats {
-                let mut out = Vec::with_capacity(prism_args.len());
-                for (index, arg) in prism_args.iter().enumerate() {
-                    if let Some((_, array)) =
-                        splat_array_operands.iter().find(|(i, _)| *i == index)
-                    {
-                        let operand = self.lower_typed_operand(array);
-                        let carrier = self.push(Node::Statements {
-                            body: vec![operand],
-                            span: span_of(&arg.location()),
-                            kind: StatementsKind::Recovered,
-                        });
-                        splat_operands.push((index, operand));
-                        out.push(carrier);
-                    } else {
-                        out.push(self.lower_typed_operand(arg));
-                    }
+            if splat_correspondence && !splat_array_operands.is_empty() {
+                for (index, array) in &splat_array_operands {
+                    let Some(array_node) = array.as_array_node() else {
+                        splat_operands.clear();
+                        break;
+                    };
+                    let Some(operand) =
+                        self.splat_operand_array_literal(args[*index], &array_node)
+                    else {
+                        splat_operands.clear();
+                        break;
+                    };
+                    splat_operands.push((*index, operand));
                 }
-                out
-            } else {
-                prism_args
-                    .iter()
-                    .map(|arg| self.lower_typed_operand(arg))
-                    .collect()
-            };
+            }
             self.typed_depth -= 1;
             // Whether the FIRST positional argument is a non-plain shape
             // (splat / bare keyword-hash / forwarded args) — recorded here
@@ -608,5 +604,52 @@ impl<'src> Builder<'src> {
         }
 
         UNMATCHED
+    }
+
+    /// Build the array-literal operand node of a splat argument from the
+    /// recovered carrier the generic lowering produced: each element reuses
+    /// the recovered node when recovery kept that exact element, or lowers
+    /// normally when the element subtree recovered nothing. An element whose
+    /// subtree recovery flattened (a control wrapper around a write) declines
+    /// the operand, leaving the splat unexpanded.
+    fn splat_operand_array_literal(
+        &mut self,
+        arg: NodeId,
+        array: &ruby_prism::ArrayNode<'_>,
+    ) -> Option<NodeId> {
+        let recovered: Vec<NodeId> = match self.nodes.get(arg.0 as usize) {
+            Some(Node::Statements {
+                kind: StatementsKind::Recovered,
+                body,
+                ..
+            }) => body.clone(),
+            Some(Node::Other { .. }) => Vec::new(),
+            _ => return None,
+        };
+        let mut matched = 0usize;
+        let mut elements = Vec::with_capacity(array.elements().len());
+        for element in array.elements().iter() {
+            let span = span_of(&element.location());
+            if let Some(&id) = recovered.iter().find(|&&id| {
+                self.nodes
+                    .get(id.0 as usize)
+                    .is_some_and(|node| node.span() == span)
+            }) {
+                matched += 1;
+                elements.push(id);
+                continue;
+            }
+            if !collect_recoverable_children(&element, self.recovery_marks()).is_empty() {
+                return None;
+            }
+            elements.push(self.lower_node(&element));
+        }
+        if matched != recovered.len() {
+            return None;
+        }
+        Some(self.push(Node::ArrayLit {
+            elements,
+            span: span_of(&array.location()),
+        }))
     }
 }

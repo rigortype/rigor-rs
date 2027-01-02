@@ -26,21 +26,22 @@ fn last_call_ty(src: &[u8]) -> String {
 
 #[test]
 fn splat_of_array_literal_expands_in_overload_selection() {
+    // The spelled-out call is the reference's equivalent positional call.
     assert_eq!(
         last_call_ty(b"[3, 1].first(*[1])\n"),
-        "Array[Constant[1] | Constant[3]]"
+        last_call_ty(b"[3, 1].first(1)\n")
     );
     assert_eq!(
         last_call_ty(b"[3, 1].first(*([1]))\n"),
-        "Array[Constant[1] | Constant[3]]"
+        last_call_ty(b"[3, 1].first(1)\n")
     );
     assert_eq!(
         last_call_ty(b"[3, 1].last(*[1])\n"),
-        "Array[Constant[1] | Constant[3]]"
+        last_call_ty(b"[3, 1].last(1)\n")
     );
     assert_eq!(
         last_call_ty(b"[3, 1].fetch(*[0])\n"),
-        "Constant[1] | Constant[3]"
+        last_call_ty(b"[3, 1].fetch(0)\n")
     );
     // No arity match: the no-match fallback reads the first block-free
     // overload (`Array#first: () -> E`), which answers the element union.
