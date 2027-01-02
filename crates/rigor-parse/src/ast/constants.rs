@@ -890,9 +890,12 @@ pub(crate) fn collect_const_writes(root: &PrismNode<'_>) -> Vec<ConstWrite> {
 
         /// The reference's `self_write_name` key for a `self::`-anchored
         /// path write, reduced to whether the key is nested below the top
-        /// level (`*::name` is the opaque fallback).
+        /// level (`*::name` is the opaque fallback). Under `singleton_cref`
+        /// only `OPAQUE_SELF` is skipped (`singleton_self_write?`); a named
+        /// rebound self from an eval-family block or meta-new path still
+        /// keys `owner::tail`.
         fn self_anchored_write_nested(&self, tail: &str) -> bool {
-            if self.singleton_cref {
+            if self.singleton_cref && matches!(self.self_owner, WriteSelf::Opaque) {
                 return false;
             }
             let key = match &self.self_owner {
@@ -908,6 +911,24 @@ pub(crate) fn collect_const_writes(root: &PrismNode<'_>) -> Vec<ConstWrite> {
                 WriteSelf::Named(owner) => format!("{owner}::{tail}"),
             };
             key.contains("::")
+        }
+
+        /// `meta_new_owner_under_cref` + `meta_new_path_target_nameable?` +
+        /// `meta_new_child_prefix` for a definite-path meta-new write under
+        /// `class << self`: `::K = …` / `C::K = …` names the block's class
+        /// (via the declaration prefix), while bare, `self::` and dynamic
+        /// targets stay opaque.
+        fn path_write_child_meta(
+            &self,
+            node: &ruby_prism::ConstantPathWriteNode<'_>,
+        ) -> Option<String> {
+            if !self.singleton_cref {
+                return None;
+            }
+            let target = node.target().as_node();
+            let _qualified = constant_path::qualified_name_or_nil(&target)?;
+            let child = constant_path::declaration_prefix(&self.prefix, &target)?;
+            Some(child.join("::"))
         }
 
         /// `meta_new_block_owner` for a plain `ConstantWriteNode`: the
@@ -1025,7 +1046,8 @@ pub(crate) fn collect_const_writes(root: &PrismNode<'_>) -> Vec<ConstWrite> {
 
         fn visit_constant_path_write_node(&mut self, node: &ruby_prism::ConstantPathWriteNode<'pr>) {
             self.path(&node.target().as_node(), true, ConstWriteLiteral::from_prism(&node.value()));
-            let old_meta = self.meta_owner.take();
+            let old_meta = self.meta_owner.clone();
+            self.meta_owner = self.path_write_child_meta(node);
             ruby_prism::visit_constant_path_write_node(self, node);
             self.meta_owner = old_meta;
         }

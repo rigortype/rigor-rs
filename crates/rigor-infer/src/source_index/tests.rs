@@ -3732,10 +3732,69 @@ fn mixin_constant_arguments_guard_declines_a_nested_first_segment() {
             "class << self",
             b"class Foo; class << self; self::Helper = 1; end; end\n".as_slice(),
         ),
+        (
+            "bare meta-new under class << self",
+            b"class << self\n  K = Class.new { self::Helper = 1 }\nend\n".as_slice(),
+        ),
+        (
+            "self:: under class << self",
+            b"class << self\n  self::Helper = 1\nend\n".as_slice(),
+        ),
+        (
+            "self::A:: under class << self",
+            b"class << self\n  self::A::Helper = 1\nend\n".as_slice(),
+        ),
     ] {
         let b = lower_src(src);
         let idx = SourceIndex::build_project(&[&a, &b], &core);
         assert!(!idx.unnamed_mixin_on_chain("Inc"), "{label} must stay live");
+    }
+
+    // Round-2 review X family: a NAMED rebound self inside `class << self`
+    // still names a nested key (`Foo::Helper` / `K::Helper`), while an
+    // opaque bare meta-new stays un-nested.
+    for (label, src) in [
+        (
+            "class_eval in singleton body",
+            b"class Foo; end\nclass << self\n  Foo.class_eval { self::Helper = 1 }\nend\n"
+                .as_slice(),
+        ),
+        (
+            "multi-segment tail in singleton body",
+            b"class Foo; end\nclass << self\n  Foo.class_eval { self::A::Helper = 1 }\nend\n"
+                .as_slice(),
+        ),
+        (
+            "rooted meta-new path in singleton body",
+            b"class << self\n  ::K = Class.new { self::Helper = 1 }\nend\n".as_slice(),
+        ),
+        (
+            "constant meta-new path in singleton body",
+            b"class << self\n  C::K = Class.new { self::Helper = 1 }\nend\n".as_slice(),
+        ),
+        (
+            "or-write in singleton class_eval",
+            b"class Foo; end\nclass << self\n  Foo.class_eval { self::Helper ||= 1 }\nend\n"
+                .as_slice(),
+        ),
+        (
+            "instance_eval in singleton body",
+            b"class Foo; end\nclass << self\n  Foo.instance_eval { self::Helper = 1 }\nend\n"
+                .as_slice(),
+        ),
+        (
+            "frozen rooted meta-new in singleton body",
+            b"class << self\n  ::K = Class.new { self::Helper = 1 }.freeze\nend\n".as_slice(),
+        ),
+        (
+            "nested class_eval in singleton body",
+            b"class Foo; end\nclass << self\n  Foo.class_eval { self::Bar.class_eval { self::Helper = 1 } }\nend\n"
+                .as_slice(),
+        ),
+    ] {
+        let b = lower_src(src);
+        let idx = SourceIndex::build_project(&[&a, &b], &core);
+        assert!(idx.unnamed_mixin_on_chain("Inc"), "{label} must guard");
     }
 
     // Receiver-form include/prepend owners enter the reference's
