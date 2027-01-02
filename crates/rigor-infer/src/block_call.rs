@@ -577,10 +577,19 @@ impl<'i> Typer<'i> {
                     arg_shapes,
                 ) {
                     if selected.len() == 1 {
+                        let arg_binding_permitted =
+                            self.arg_binding_permitted(name, method, DefKind::Singleton);
+                        let vars = self.singleton_shape_type_vars(
+                            name,
+                            &selected[0],
+                            arg_classes,
+                            arg_shapes,
+                            arg_binding_permitted,
+                        );
                         if let Some(ty) = self.intern_method_return_shape(
                             &selected[0].return_shape,
                             interner,
-                            &[],
+                            &vars,
                             name,
                             true,
                         ) {
@@ -668,8 +677,10 @@ impl<'i> Typer<'i> {
                     .collect(),
                 _ => Vec::new(),
             };
-            let arg_binding_permitted = plain_arg_count == Some(0)
-                && self.arg_binding_permitted(class_name, method, DefKind::Instance);
+            let arg_binding_permitted =
+                self.arg_binding_permitted(class_name, method, DefKind::Instance);
+            let own_def =
+                self.source.project_declares_method(self.file_key, class_name, method);
             if let Some(crate::source_index::RbsInstanceAnswer::Return(ret)) = self
                 .source
                 .rbs_instance_answer_for_call_with_receiver_args(
@@ -677,7 +688,7 @@ impl<'i> Typer<'i> {
                     class_name,
                     method,
                     false,
-                    true,
+                    own_def,
                     plain_arg_count,
                     true,
                     arg_classes,
