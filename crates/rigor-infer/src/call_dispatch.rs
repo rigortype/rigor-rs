@@ -3516,6 +3516,67 @@ impl<'i> Typer<'i> {
         }
     }
 
+    /// The reference overload selector translates a method `Variable` through
+    /// the receiver's class `type_vars` map, so a method variable spelled like
+    /// a receiver class parameter is tested against the receiver's type
+    /// argument during selection (upstream #4077 shadows it only on the return
+    /// path). Returns `false` when a positional parameter that way names a
+    /// bound class variable rejects the landed argument's class.
+    #[allow(clippy::too_many_arguments)]
+    fn project_sig_selection_accepts(
+        &self,
+        ov: &OverloadSignature,
+        class_name: &str,
+        receiver_type_args: &[RbsConstantShape],
+        arg_classes: Option<&[&str]>,
+        arg_shapes: Option<&[RbsConstantShape]>,
+        argc: usize,
+    ) -> bool {
+        let Some(params) = self.index.class_type_param_names(class_name) else {
+            return true;
+        };
+        if params.is_empty() || receiver_type_args.is_empty() {
+            return true;
+        }
+        let positional = ov
+            .required_positionals
+            .iter()
+            .chain(ov.optional_positionals.iter());
+        for (idx, param) in positional.enumerate().take(argc) {
+            let RetainedParamType::Variable(name) = param else {
+                continue;
+            };
+            let Some((_, bound)) = params
+                .iter()
+                .zip(receiver_type_args)
+                .find(|(n, _)| **n == *name)
+            else {
+                continue;
+            };
+            let arg_class = arg_classes
+                .and_then(|classes| classes.get(idx).copied())
+                .or_else(|| {
+                    arg_shapes.and_then(|shapes| shapes.get(idx)).and_then(|shape| {
+                        match shape {
+                            RbsConstantShape::ClassInstance(n, _) => Some(*n),
+                            RbsConstantShape::Literal(scalar) => {
+                                Some(folding::scalar_class(scalar))
+                            }
+                            RbsConstantShape::Nil => Some("NilClass"),
+                            _ => None,
+                        }
+                    })
+                });
+            let Some(arg_class) = arg_class else {
+                continue;
+            };
+            if !self.index.shape_accepts_arg_class(bound, arg_class) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Project-`sig/` instance return whose selected overload's retained shape
     /// mentions type variables (a method/class parameter, a variable-bearing
     /// tuple or generic application). The concrete-return carrier cannot hold
@@ -3554,6 +3615,13 @@ impl<'i> Typer<'i> {
         let arg_refs: Option<Vec<&str>> = arg_classes
             .as_ref()
             .map(|v| v.iter().map(String::as_str).collect());
+        let receiver_type_args: Vec<RbsConstantShape> = match interner.get(recv_ty) {
+            Type::Nominal { args, .. } if !args.is_empty() => args
+                .iter()
+                .map(|&a| self.rbs_shape_for_type(a, interner))
+                .collect(),
+            _ => Vec::new(),
+        };
         let selected = self.index.select_instance_overloads_for_call(
             class_name,
             method,
@@ -3562,23 +3630,33 @@ impl<'i> Typer<'i> {
             arg_refs.as_deref(),
             arg_shapes.as_deref(),
         )?;
-        let [ov] = selected.as_slice() else {
+        let [selected_ov] = selected.as_slice() else {
             return None;
+        };
+        let ov = if self.project_sig_selection_accepts(
+            selected_ov,
+            class_name,
+            &receiver_type_args,
+            arg_refs.as_deref(),
+            arg_shapes.as_deref(),
+            argc,
+        ) {
+            selected_ov.clone()
+        } else {
+            // The reference's no-match fallback reads the first non-block-required
+            // overload in declared order.
+            self.index
+                .qualified_method_overloads(class_name, method)?
+                .into_iter()
+                .find(|candidate| !candidate.block_required)?
         };
         if !const_shape_has_variable(&ov.return_shape) {
             return None;
         }
-        let receiver_type_args: Vec<RbsConstantShape> = match interner.get(recv_ty) {
-            Type::Nominal { args, .. } if !args.is_empty() => args
-                .iter()
-                .map(|&a| self.rbs_shape_for_type(a, interner))
-                .collect(),
-            _ => Vec::new(),
-        };
         let arg_binding_permitted =
             self.arg_binding_permitted(class_name, method, DefKind::Instance);
         let vars = self.project_sig_instance_type_vars(
-            ov,
+            &ov,
             class_name,
             &receiver_type_args,
             arg_refs.as_deref(),
@@ -4050,6 +4128,12 @@ impl<'i> Typer<'i> {
         let Some(argc) = argc else {
             return vars;
         };
+        let required = ov.required_positionals.len();
+        let arity_admits = ov.has_rest_positionals
+            || (argc >= required && argc <= required + ov.optional_positionals.len());
+        if !arity_admits {
+            return vars;
+        }
         let params = ov
             .required_positionals
             .iter()
@@ -5782,10 +5866,16 @@ impl crate::Typer<'_> {
                         }
                         return self.intern_const_shape(bound, interner);
                     }
-                    // The method's own parameter shadows the receiver class's
-                    // (or is unbound): the receiver binding is gone, so the
-                    // variable translates to `Dynamic[top]`.
-                    return Some(interner.untyped());
+                    if receiver_param.is_some() {
+                        // The method's own parameter shadows the receiver
+                        // class's: the receiver binding is gone, so the
+                        // variable translates to `Dynamic[top]`.
+                        return Some(interner.untyped());
+                    }
+                    // A non-colliding unbound method parameter keeps the
+                    // pre-existing decline (it never had a receiver binding
+                    // to shadow).
+                    return None;
                 }
                 Some(
                     receiver_param

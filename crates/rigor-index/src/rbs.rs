@@ -11460,6 +11460,13 @@ impl CoreData {
         self.param_accepts_arg_class_depth(t, arg_class, 0)
     }
 
+    /// [`Self::param_accepts_arg_class`] over a retained constant shape (the
+    /// receiver's class type-argument binding the overload selector substitutes
+    /// for a method type variable of the same name).
+    pub fn shape_accepts_arg_class(&self, bound: &RbsConstantShape, arg_class: &str) -> bool {
+        self.param_accepts_arg_class(&shape_to_retained(bound), arg_class)
+    }
+
     /// The name-keyed twin of [`Self::param_accepts_arg_class`]'s
     /// `ClassInstance` arm: does a parameter naming `param_name` accept a
     /// non-nil argument of class `arg_class`? Used by the translated
