@@ -12,6 +12,14 @@ use rigor_types::{Interner, RefinementId, Scalar, Type, TypeId};
 
 use crate::{folding, DefKind, ParamBoundReturn, TypeEnv, Typer};
 
+/// The reference `TopLevelDef.explicit_receiver_verdict` three-way answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExplicitReceiverVerdict {
+    Answers,
+    MayAnswer,
+    Never,
+}
+
 /// The index's private `overload_arity_admits`, copied so finding 4 can
 /// admit a call without a new public API on the owned RBS module.
 fn overload_arity_admits(ov: &OverloadSignature, n: usize) -> bool {
@@ -175,6 +183,7 @@ impl<'i> Typer<'i> {
         };
         let recv_ty = receiver_override.unwrap_or_else(|| {
             self.self_receiver_type(ast, receiver, interner)
+                .or_else(|| self.project_constant_receiver_singleton_type(ast, receiver, interner))
                 .unwrap_or_else(|| self.type_of(ast, receiver, env, interner))
         });
         if method == "send" {
@@ -204,6 +213,26 @@ impl<'i> Typer<'i> {
             }
         }
         let rest = &args[1..];
+        // The reference `CallLadder::LiteralSend` asks `TopLevelDef.try_call`
+        // for the target ahead of the dispatcher (and ahead of
+        // `OverridingDef`, which the port reaches through `type_call_impl`):
+        // an explicit-receiver `send` / `__send__` target reaches the
+        // project's top-level `def` (#3970); `public_send` cannot reach the
+        // private `Object` method and stays out.
+        let nested_sender = (inner_name == "send"
+            || inner_name == "__send__"
+            || inner_name == "public_send")
+            && !rest.is_empty();
+        if (method == "send" || method == "__send__") && !nested_sender {
+            if let Some(ty) = self.explicit_send_toplevel_def_type(
+                &inner_name,
+                recv_ty,
+                rest.len(),
+                interner,
+            ) {
+                return Some(ty);
+            }
+        }
         let ty = self.type_call_impl(
             ast,
             receiver,
@@ -221,6 +250,279 @@ impl<'i> Typer<'i> {
             false,
         );
         Some(ty)
+    }
+
+    /// The project class/module constant receiver as `Singleton[C]`, for the
+    /// explicit-send top-level-def veto. `type_of` leaves a source-only
+    /// constant untyped, but the reference types `C.send(:m)`'s receiver as
+    /// `Singleton[C]` and judges its singleton chain.
+    fn project_constant_receiver_singleton_type(
+        &self,
+        ast: &LoweredAst,
+        receiver: NodeId,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        let name = self.project_constant_receiver(ast, receiver)?;
+        let class_id = self
+            .index
+            .class_id(&name)
+            .or_else(|| self.source.class_id(&name))?;
+        Some(interner.intern(Type::Singleton(class_id)))
+    }
+
+    /// The reference `CallLadder::TopLevelDef.try_call` for an explicit-
+    /// receiver `send` / `__send__` target (`explicit_send_target?`): the
+    /// raw project-wide top-level-def table, then the explicit-send receiver
+    /// veto. `None` declines to the ordinary ladder; `Some(ty)` answers the
+    /// target (`Dynamic[top]` when the bind cannot be folded here).
+    fn explicit_send_toplevel_def_type(
+        &self,
+        method_name: &str,
+        receiver_ty: TypeId,
+        arg_count: usize,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        if !self.source.is_project_toplevel_def(method_name) {
+            return None;
+        }
+        match self.explicit_receiver_verdict(receiver_ty, method_name, interner) {
+            ExplicitReceiverVerdict::Answers => None,
+            ExplicitReceiverVerdict::MayAnswer => Some(interner.untyped()),
+            ExplicitReceiverVerdict::Never => {
+                Some(self.toplevel_def_send_answer(method_name, arg_count, interner))
+            }
+        }
+    }
+
+    /// The reference `TopLevelDef.try_call` implicit-self entry for a literal
+    /// `send` / `__send__` / `public_send` target: the confidence-gated
+    /// top-level-def bind with `binding_veto`'s implicit arm. `None` declines
+    /// to the ordinary path; `Some(ty)` answers the target.
+    fn implicit_send_toplevel_def_type(
+        &self,
+        ast: &LoweredAst,
+        site: rigor_parse::Span,
+        method_name: &str,
+        arg_count: usize,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        if !self.source.is_project_toplevel_def(method_name) {
+            return None;
+        }
+        if self.self_answers(ast, site, method_name) {
+            return None;
+        }
+        // The port's conservative stand-in for the reference's #316 opaque
+        // block-self gate: decline inside a literal block.
+        if self.inside_block(ast, site) {
+            return None;
+        }
+        if let crate::dead::CallSelf::Instance(qual) = self.call_self(ast, site) {
+            if !qual.is_empty() && self.object_unreachable(&qual) {
+                return Some(interner.untyped());
+            }
+        }
+        Some(self.toplevel_def_send_answer(method_name, arg_count, interner))
+    }
+
+    /// The bound top-level def's answer for a send target: the literal-tail
+    /// fold when it hits, else `Dynamic[top]` (the reference's `try_call`
+    /// shadow: a bound def never falls through to the dispatcher/RBS tiers).
+    fn toplevel_def_send_answer(
+        &self,
+        method_name: &str,
+        arg_count: usize,
+        interner: &mut Interner,
+    ) -> TypeId {
+        match self.source.toplevel_def_literal(method_name, arg_count) {
+            Some(scalar) => interner.intern(Type::Constant(scalar)),
+            None => interner.untyped(),
+        }
+    }
+
+    /// The implicit-self literal-send entry (`LiteralSend.try_call` for a
+    /// receiverless `send(:name, …)`): the literal selector and the target's
+    /// top-level-def rung. A non-literal selector, a splat/forwarded argument,
+    /// a block, or a non-genuine own `send` declines.
+    pub(crate) fn implicit_literal_send_target_type(
+        &self,
+        ast: &LoweredAst,
+        site: rigor_parse::Span,
+        outer_method: &str,
+        args: &[NodeId],
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        if !(outer_method == "send" || outer_method == "__send__" || outer_method == "public_send") {
+            return None;
+        }
+        let &first = args.first()?;
+        let inner_name = match ast.get(first) {
+            Node::SymbolLit { value, .. } => value.as_str(),
+            _ => return None,
+        };
+        let rest = &args[1..];
+        if rest
+            .iter()
+            .any(|&a| matches!(ast.get(a), Node::Other { .. } | Node::Statements { .. }))
+        {
+            return None;
+        }
+        if outer_method == "send" && !self.implicit_self_genuine_send(ast, site) {
+            return None;
+        }
+        self.implicit_send_toplevel_def_type(ast, site, inner_name, rest.len(), interner)
+    }
+
+    /// `GenuineSend.type?` for an implicit-self call's receiver: the scope's
+    /// `self_type` (or `Nominal[Object]` at top level) reaches `Kernel#send`
+    /// rather than a project-defined `send`.
+    fn implicit_self_genuine_send(&self, ast: &LoweredAst, site: rigor_parse::Span) -> bool {
+        match self.call_self(ast, site) {
+            crate::dead::CallSelf::Instance(q) if !q.is_empty() => {
+                self.genuine_send_class_side(&q, false)
+            }
+            crate::dead::CallSelf::Singleton(q) if !q.is_empty() => {
+                self.genuine_send_class_side(&q, true)
+            }
+            crate::dead::CallSelf::Unmodelled => self.genuine_send_class_side("Object", false),
+            _ => true,
+        }
+    }
+
+    /// The reference `TopLevelDef.explicit_receiver_verdict` (`#3970`): where
+    /// the explicit send's receiver stands against the private `Object`
+    /// top-level `def`.
+    fn explicit_receiver_verdict(
+        &self,
+        receiver_ty: TypeId,
+        method_name: &str,
+        interner: &Interner,
+    ) -> ExplicitReceiverVerdict {
+        match interner.get(receiver_ty) {
+            Type::Union(members) => {
+                if members.is_empty() {
+                    return ExplicitReceiverVerdict::MayAnswer;
+                }
+                let mut all_answers = true;
+                let mut all_never = true;
+                for &member in members {
+                    match self.explicit_receiver_verdict(member, method_name, interner) {
+                        ExplicitReceiverVerdict::Answers => all_never = false,
+                        ExplicitReceiverVerdict::Never => all_answers = false,
+                        ExplicitReceiverVerdict::MayAnswer => {
+                            all_answers = false;
+                            all_never = false;
+                        }
+                    }
+                }
+                if all_answers {
+                    ExplicitReceiverVerdict::Answers
+                } else if all_never {
+                    ExplicitReceiverVerdict::Never
+                } else {
+                    ExplicitReceiverVerdict::MayAnswer
+                }
+            }
+            Type::DataInstance { class, members } => {
+                if members.iter().any(|(name, _)| name == method_name) {
+                    return ExplicitReceiverVerdict::Answers;
+                }
+                match self.class_name_for_class_id(*class) {
+                    Some(name) => self.instance_receiver_verdict(&name, method_name),
+                    None => self.instance_receiver_verdict("Data", method_name),
+                }
+            }
+            Type::Nominal { class, .. } => match self.class_name_for_class_id(*class) {
+                Some(name) => self.instance_receiver_verdict(&name, method_name),
+                None => ExplicitReceiverVerdict::MayAnswer,
+            },
+            Type::Singleton(class) => match self.class_name_for_class_id(*class) {
+                Some(name) => self.singleton_receiver_verdict(&name, method_name),
+                None => ExplicitReceiverVerdict::MayAnswer,
+            },
+            Type::Constant(scalar) => {
+                self.instance_receiver_verdict(scalar_class_name(scalar), method_name)
+            }
+            Type::Tuple(_) => self.instance_receiver_verdict("Array", method_name),
+            Type::HashShape(_, _) => self.instance_receiver_verdict("Hash", method_name),
+            _ => ExplicitReceiverVerdict::MayAnswer,
+        }
+    }
+
+    /// The instance side of [`Self::explicit_receiver_verdict`]: proven
+    /// answers ahead of `::Object` decline, open/unnamed/unreachable chains
+    /// may answer, and the rest bind the top-level def.
+    fn instance_receiver_verdict(
+        &self,
+        class_name: &str,
+        method_name: &str,
+    ) -> ExplicitReceiverVerdict {
+        let name = class_name.trim_start_matches("::");
+        if name.is_empty() {
+            return ExplicitReceiverVerdict::MayAnswer;
+        }
+        if self
+            .source
+            .project_declares_method_through_ancestors(self.file_key(), name, method_name)
+            || self.rbs_ancestor_answers(name, method_name)
+        {
+            return ExplicitReceiverVerdict::Answers;
+        }
+        if self.object_unreachable(name)
+            || self.source.instance_open_names_on_chain(name)
+            || self.source.unnamed_mixin_on_chain(name)
+        {
+            return ExplicitReceiverVerdict::MayAnswer;
+        }
+        ExplicitReceiverVerdict::Never
+    }
+
+    /// The singleton side of [`Self::explicit_receiver_verdict`].
+    fn singleton_receiver_verdict(
+        &self,
+        class_name: &str,
+        method_name: &str,
+    ) -> ExplicitReceiverVerdict {
+        let name = class_name.trim_start_matches("::");
+        if name.is_empty() {
+            return ExplicitReceiverVerdict::MayAnswer;
+        }
+        if self.source.singleton_def_may_be_declared(name, method_name)
+            || self.index.singleton_declared_own(name, method_name)
+        {
+            return ExplicitReceiverVerdict::Answers;
+        }
+        if self.source.singleton_unnamed_mixin_on_chain(name) {
+            return ExplicitReceiverVerdict::MayAnswer;
+        }
+        ExplicitReceiverVerdict::Never
+    }
+
+    /// `TopLevelDef.object_unreachable?` (`#3970`): a `BasicObject`
+    /// descendant's instance MRO never reaches `::Object`, so the private
+    /// top-level def cannot bind through it.
+    fn object_unreachable(&self, class_name: &str) -> bool {
+        let name = class_name.trim_start_matches("::");
+        let ancestors = self.index.instance_ancestor_names(name);
+        if !ancestors.is_empty() {
+            return ancestors.contains(&"BasicObject") && !ancestors.contains(&"Object");
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut current = name.to_string();
+        while seen.insert(current.clone()) {
+            let Some(next) = self.source.superclass_or_written(&current) else {
+                return false;
+            };
+            let next = next.trim_start_matches("::");
+            if next == "BasicObject" {
+                return true;
+            }
+            if next == "Object" || next.is_empty() {
+                return false;
+            }
+            current = next.to_string();
+        }
+        false
     }
 
     /// The type of an explicit `self` receiver for the literal-send

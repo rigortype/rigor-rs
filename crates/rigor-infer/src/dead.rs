@@ -1350,7 +1350,7 @@ impl<'i> Typer<'i> {
     /// cut-off). The walk uses the WRITTEN ancestor names —
     /// `override_ancestor_names` drops non-project ancestors, which is
     /// exactly the surface being asked here.
-    fn rbs_ancestor_answers(&self, qual: &str, name: &str) -> bool {
+    pub(crate) fn rbs_ancestor_answers(&self, qual: &str, name: &str) -> bool {
         let mut queue: Vec<String> = vec![qual.to_string()];
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut visited = 0usize;
