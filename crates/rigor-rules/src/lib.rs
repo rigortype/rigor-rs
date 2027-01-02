@@ -124,3 +124,6 @@ mod self_object_cond_1405_tests;
 
 #[cfg(test)]
 mod inline_rbs_1465_tests;
+
+#[cfg(test)]
+mod interface_argument_1522_tests;

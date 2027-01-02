@@ -1,0 +1,20 @@
+interface _Closable
+  def close: () -> void
+end
+
+type closable = _Closable
+
+class Window
+  def shut: (_Closable) -> void
+  def shut_opt: (_Closable?) -> void
+  def shut_union: (_Closable | String) -> void
+  def shut_multi: (_Closable) -> void
+                | (_Closable, Integer) -> void
+  def shut_alias: (closable) -> void
+  def shut_core: (_ToStr) -> void
+  def take_str: (String) -> void
+end
+
+class Door
+  def close: () -> void
+end

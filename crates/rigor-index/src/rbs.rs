@@ -2038,6 +2038,12 @@ pub struct CoreData {
     /// return/arity/overloads/etc., so an alias resolved through a module
     /// self-type that names an interface carries the original signature.
     interface_members: HashMap<&'static str, Arc<InterfaceMembers>>,
+    /// Issue #1522 (upstream #3597) — interface names whose EVERY ingested
+    /// declaration came from a project `signature_paths:` file (the reference
+    /// `Environment::ProjectAuthoredInterfaces`). Built, plugin, collection
+    /// and (declined) inline declarations are excluded. Read by
+    /// [`Self::project_authored_interface`].
+    project_authored_interfaces: HashSet<&'static str>,
     /// ADR-0042 Slice 1: the qualified-key registry — `"ERB::Util"` and
     /// `"CGI::Util"` are DISTINCT entries here, unlike `classes` where both
     /// collapse onto the shared short key `"Util"`. PURELY ADDITIVE: no
@@ -2730,6 +2736,7 @@ impl CoreData {
             constant_types,
             type_names,
             synthesized_type_names,
+            project_authored_interfaces,
         ) = builder.finish();
         // 4) Neutralise the classes whose definition the REFERENCE cannot build
         //    (see `UNBUILDABLE_DEFINITIONS`). Applied LAST, after project `sig/`
@@ -2845,6 +2852,7 @@ impl CoreData {
                 type_alias_params,
                 interface_method_names,
                 interface_members,
+                project_authored_interfaces,
                 qualified,
                 short_to_qualified,
                 object_constants,
@@ -11331,6 +11339,15 @@ impl CoreData {
             .map(|v| v.as_slice())
     }
 
+    /// Issue #1522 (upstream #3597) — whether `name` is a project-authored
+    /// interface: every declaration of it came from a file under the project's
+    /// configured `signature_paths:` (never a collection gem directory, a
+    /// bundled or plugin signature, or an inline RBS buffer the port declines).
+    pub fn project_authored_interface(&self, name: &str) -> bool {
+        self.project_authored_interfaces
+            .contains(name.strip_prefix("::").unwrap_or(name))
+    }
+
     // -- ATM shared-substrate acceptance walk (Slice 2) ------------------------
     //
     // The two argument-compatibility predicates the `call.argument-type-mismatch`
@@ -13192,6 +13209,7 @@ impl CoreData {
             type_alias_params: HashMap::new(),
             interface_method_names: HashMap::new(),
             interface_members: HashMap::new(),
+            project_authored_interfaces: HashSet::new(),
             // ADR-0042 Slice 1: the stub models no qualified registry either —
             // empty keeps the new accessors conservatively inert (never
             // falsely `true`), same as the other ATM-substrate maps above.
@@ -13436,6 +13454,7 @@ type BuiltData = (
     HashMap<&'static str, RbsConstantShape>,
     HashSet<&'static str>,
     HashSet<&'static str>,
+    HashSet<&'static str>,
 );
 
 /// The signature-bearing half of a flattened interface definition: the same
@@ -13628,6 +13647,13 @@ struct Builder {
     /// leaf keys, first write wins). Flattened over included interfaces by
     /// [`Self::finish`] into [`CoreData::interface_method_names`].
     interface_raw: HashMap<&'static str, RawInterface>,
+    /// Issue #1522 (upstream #3597) — the qualified names of interfaces with
+    /// at least one declaration from a project `signature_paths:` file, and
+    /// with at least one declaration from any other source (bundled, plugin,
+    /// collection). `finish` hands the difference to
+    /// [`CoreData::project_authored_interfaces`].
+    interface_project_declared: HashSet<&'static str>,
+    interface_non_project_declared: HashSet<&'static str>,
     /// ADR-0042 Slice 1: the NEW qualified-key registry, keyed by
     /// [`qualified_name`] instead of the short leaf. Populated ALONGSIDE
     /// `classes` (every class/module ingest writes to BOTH); PURELY ADDITIVE —
@@ -16529,6 +16555,11 @@ impl Builder {
             return;
         };
         let qual = qualified_name(enclosing, &i.name());
+        if self.conformance.current_is_project() {
+            self.interface_project_declared.insert(qual);
+        } else {
+            self.interface_non_project_declared.insert(qual);
+        }
         let child_enclosing: Vec<&'static str> =
             enclosing.iter().copied().chain(std::iter::once(qual)).collect();
         self.known_type_names.insert(qual);
@@ -18741,6 +18772,11 @@ impl Builder {
             .chain(self.class_alias_targets.keys().copied())
             .collect();
         let (interface_method_names, interface_members) = self.flattened_interface_data();
+        let project_authored_interfaces: HashSet<&'static str> = self
+            .interface_project_declared
+            .difference(&self.interface_non_project_declared)
+            .copied()
+            .collect();
         (
             self.classes,
             self.toplevel_classes,
@@ -18754,6 +18790,7 @@ impl Builder {
             self.constant_types,
             type_names,
             self.synthesized_type_names,
+            project_authored_interfaces,
         )
     }
 
@@ -22223,3 +22260,7 @@ mod collection_shape_stage2_tests;
 /// rigor-rs#286: RBS attribute members type their generated methods.
 #[cfg(test)]
 mod attr_member_type_tests;
+
+/// Issue #1522 (upstream #3597): per-interface declaration provenance.
+#[cfg(test)]
+mod project_authored_interface_tests;
