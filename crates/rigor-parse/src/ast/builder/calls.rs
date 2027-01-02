@@ -6,8 +6,26 @@ use crate::ruby_prism::Node as PrismNode;
 use super::operand_effects;
 use super::{
     block_param_names, constant_list_names, constant_string, span_of, Builder, Compound, HandOff,
-    HandOffArg, HandOffKind, Node, NodeId, Span, UNMATCHED,
+    HandOffArg, HandOffKind, Node, NodeId, Span, StatementsKind, UNMATCHED,
 };
+
+/// The array-literal operand of a splat (`SplatArity.tuple_operand`): the
+/// expression itself, or the single statement inside one `ParenthesesNode`.
+/// Double parentheses and any other operand decline.
+fn tuple_array_operand<'pr>(splat: &ruby_prism::SplatNode<'pr>) -> Option<PrismNode<'pr>> {
+    let mut node = splat.expression()?;
+    if let Some(parens) = node.as_parentheses_node() {
+        let body = parens.body()?;
+        let statements = body.as_statements_node()?;
+        let mut only = statements.body().iter();
+        let inner = only.next()?;
+        if only.next().is_some() {
+            return None;
+        }
+        node = inner;
+    }
+    node.as_array_node().map(|_| node)
+}
 
 impl<'src> Builder<'src> {
     /// [`Self::lower_node`]'s call-shaped arms: the compound index writes
@@ -223,10 +241,57 @@ impl<'src> Builder<'src> {
             // lower like any other node — a downstream rule that needs to
             // distinguish them reads `args_plain_positional` / `args_all_plain`
             // / `first_arg_nonplain`, never the lowered children.
-            let args = call
+            // Splat operands that are array literals (or one parenthesised
+            // single-statement array literal) are exposed for typing by
+            // overload selection (`SplatArity.tuple_expansion`): the argument
+            // itself keeps the untyped recovered carrier, wrapping the lowered
+            // array literal so its subtree is lowered once.
+            let prism_args: Vec<PrismNode<'_>> = call
                 .arguments()
-                .map(|a| self.lower_body(&a.arguments()))
+                .map(|a| a.arguments().iter().collect())
                 .unwrap_or_default();
+            let mut splat_array_operands: Vec<(usize, PrismNode<'_>)> = Vec::new();
+            let mut splat_correspondence = true;
+            for (index, arg) in prism_args.iter().enumerate() {
+                if let Some(splat) = arg.as_splat_node() {
+                    match tuple_array_operand(&splat) {
+                        Some(array) => splat_array_operands.push((index, array)),
+                        None => splat_correspondence = false,
+                    }
+                } else if arg.as_keyword_hash_node().is_some()
+                    || arg.as_block_argument_node().is_some()
+                    || arg.as_forwarding_arguments_node().is_some()
+                {
+                    splat_correspondence = false;
+                }
+            }
+            let expandable_splats = splat_correspondence && !splat_array_operands.is_empty();
+            let mut splat_operands: Vec<(usize, NodeId)> = Vec::new();
+            let args = if expandable_splats {
+                let mut out = Vec::with_capacity(prism_args.len());
+                for (index, arg) in prism_args.iter().enumerate() {
+                    if let Some((_, array)) =
+                        splat_array_operands.iter().find(|(i, _)| *i == index)
+                    {
+                        let operand = self.lower_typed_operand(array);
+                        let carrier = self.push(Node::Statements {
+                            body: vec![operand],
+                            span: span_of(&arg.location()),
+                            kind: StatementsKind::Recovered,
+                        });
+                        splat_operands.push((index, operand));
+                        out.push(carrier);
+                    } else {
+                        out.push(self.lower_typed_operand(arg));
+                    }
+                }
+                out
+            } else {
+                prism_args
+                    .iter()
+                    .map(|arg| self.lower_typed_operand(arg))
+                    .collect()
+            };
             self.typed_depth -= 1;
             // Whether the FIRST positional argument is a non-plain shape
             // (splat / bare keyword-hash / forwarded args) — recorded here
@@ -527,6 +592,7 @@ impl<'src> Builder<'src> {
                 args_static_kwhash_tail,
                 args_literal_empty_double_splat_tail,
                 args_unknown_correspondence,
+                splat_operands,
                 span: call_span,
             });
             if !hand_args.is_empty() || block_pass.is_some() {

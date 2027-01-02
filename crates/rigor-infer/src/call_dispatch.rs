@@ -52,6 +52,7 @@ impl<'i> Typer<'i> {
         args_static_kwhash_tail: bool,
         args_literal_empty_double_splat_tail: bool,
         args_unknown_correspondence: bool,
+        splat_operands: &[(usize, NodeId)],
         has_block: bool,
         env: &TypeEnv,
         interner: &mut Interner,
@@ -66,6 +67,7 @@ impl<'i> Typer<'i> {
             args_static_kwhash_tail,
             args_literal_empty_double_splat_tail,
             args_unknown_correspondence,
+            splat_operands,
             has_block,
             env,
             interner,
@@ -85,6 +87,7 @@ impl<'i> Typer<'i> {
         args_static_kwhash_tail: bool,
         args_literal_empty_double_splat_tail: bool,
         args_unknown_correspondence: bool,
+        splat_operands: &[(usize, NodeId)],
         has_block: bool,
         env: &TypeEnv,
         interner: &mut Interner,
@@ -125,6 +128,7 @@ impl<'i> Typer<'i> {
             args_static_kwhash_tail,
             args_literal_empty_double_splat_tail,
             args_unknown_correspondence,
+            splat_operands,
             env,
             interner,
             true,
@@ -209,6 +213,7 @@ impl<'i> Typer<'i> {
             args_static_kwhash_tail,
             args_literal_empty_double_splat_tail,
             false,
+            &[],
             false,
             env,
             interner,
@@ -595,7 +600,7 @@ impl<'i> Typer<'i> {
     ) -> TypeId {
         // The synthesized `recv[k]`/`recv.attr` read carries only the index /
         // plain exprs — plain positional by construction.
-        self.type_call_declines(ast, receiver, method, args, true, false, false, false, env, interner, false, None)
+        self.type_call_declines(ast, receiver, method, args, true, false, false, false, &[], env, interner, false, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -611,6 +616,7 @@ impl<'i> Typer<'i> {
         args_static_kwhash_tail: bool,
         args_literal_empty_double_splat_tail: bool,
         args_unknown_correspondence: bool,
+        splat_operands: &[(usize, NodeId)],
         env: &TypeEnv,
         interner: &mut Interner,
         user_facing: bool,
@@ -1703,6 +1709,18 @@ impl<'i> Typer<'i> {
 
         // Tier 3 (-ish): resolve receiver class -> method return class.
         if let Some(class_name) = self.dispatch_class_name(interner, recv_ty) {
+            // The reference `RbsDispatch.selection_args` (`rbs_dispatch.rb:181`):
+            // a splat of a known tuple array literal is spelled out as its
+            // elements before overload selection. The ShapeDispatch arms below
+            // (`refinement_projection`, `clamp`, the tuple folds) still read the
+            // original argument list.
+            let expansion = self.tuple_expansion(ast, args, splat_operands, env, interner);
+            let splat_expanded = expansion.is_some();
+            let selection_args: &[NodeId] = expansion.as_deref().unwrap_or(args);
+            let selection_plain = args_plain_positional || splat_expanded;
+            let selection_static_kwhash_tail =
+                !splat_expanded && args_static_kwhash_tail;
+            let selection_unknown = !splat_expanded && args_unknown_correspondence;
             // `Array[E]#[]` binds the receiver's element type variable on the
             // `(int)` overload. The port's flat return table cannot represent
             // that substitution (and the overload set also carries the Range
@@ -1712,8 +1730,8 @@ impl<'i> Typer<'i> {
             // of `Array#[]` does not displace the core signature on this
             // dispatch path (probed against the reference).
             if method == "[]"
-                && args_plain_positional
-                && args.len() == 1
+                && selection_plain
+                && selection_args.len() == 1
                 && class_name == "Array"
             {
                 let elem = match interner.get(recv_ty) {
@@ -1723,7 +1741,7 @@ impl<'i> Typer<'i> {
                     _ => None,
                 };
                 if let Some(elem) = elem {
-                    let arg_ty = self.type_of(ast, args[0], env, interner);
+                    let arg_ty = self.type_of(ast, selection_args[0], env, interner);
                     if matches!(
                         interner.get(arg_ty),
                         Type::Constant(Scalar::Int(_) | Scalar::BigInt(_))
@@ -1741,13 +1759,13 @@ impl<'i> Typer<'i> {
             // and every scalar `Array(5)` lost the element's chained
             // diagnostics once #1270 made `Array(v)` a `Nominal`.
             if matches!(method, "first" | "last")
-                && args_plain_positional
-                && args.len() <= 1
+                && selection_plain
+                && selection_args.len() <= 1
                 && class_name == "Array"
             {
                 if let Type::Nominal { args: type_args, .. } = interner.get(recv_ty) {
                     if type_args.len() == 1 {
-                        if args.is_empty() {
+                        if selection_args.is_empty() {
                             self.note_optimistic_call();
                             let elem = type_args[0];
                             return self.wrap_optimistic_nil_free(elem, interner);
@@ -1834,7 +1852,7 @@ impl<'i> Typer<'i> {
             if let Some(ty) = self.block_free_enumerator_return(
                 class_name,
                 method,
-                args_plain_positional,
+                selection_plain,
                 interner,
             ) {
                 return ty;
@@ -1861,10 +1879,11 @@ impl<'i> Typer<'i> {
                         recv_ty,
                         method,
                         ast,
-                        args,
-                        args_plain_positional,
-                        args_static_kwhash_tail,
-                        args_unknown_correspondence,
+                        selection_args,
+                        selection_plain,
+                        selection_static_kwhash_tail,
+                        selection_unknown,
+                        splat_expanded,
                         env,
                         interner,
                     ) {
@@ -1888,10 +1907,11 @@ impl<'i> Typer<'i> {
                         recv_ty,
                         method,
                         ast,
-                        args,
-                        args_plain_positional,
-                        args_static_kwhash_tail,
-                        args_unknown_correspondence,
+                        selection_args,
+                        selection_plain,
+                        selection_static_kwhash_tail,
+                        selection_unknown,
+                        splat_expanded,
                         env,
                         interner,
                     ) {
@@ -1906,7 +1926,7 @@ impl<'i> Typer<'i> {
                 // call to a value either, so its carrier is the union and no
                 // negative rule fires on it. Decline to `Dynamic[top]` there.
                 let untyped_arg = self.rbs_dispatch_declines_on_untyped_arg(
-                    class_name, method, ast, args, env, interner,
+                    class_name, method, ast, selection_args, env, interner,
                 );
                 if untyped_arg {
                     return interner.untyped();
@@ -2015,20 +2035,21 @@ impl<'i> Typer<'i> {
                     recv_ty,
                     method,
                     ast,
-                    args,
-                    args_plain_positional,
-                    args_static_kwhash_tail,
-                    args_unknown_correspondence,
+                    selection_args,
+                    selection_plain,
+                    selection_static_kwhash_tail,
+                    selection_unknown,
+                    splat_expanded,
                     env,
                     interner,
                 ) {
                     return ty;
                 }
             }
-            if args_plain_positional {
+            if selection_plain {
                 if let Some(overloads) = self.index.method_overloads(class_name, method) {
                     if let Some(ty) = self.proven_overload_return(
-                        &overloads, recv_ty, ast, args, env, interner,
+                        &overloads, recv_ty, ast, selection_args, env, interner,
                     ) {
                         return ty;
                     }
@@ -5705,6 +5726,105 @@ impl crate::Typer<'_> {
         }
     }
 
+    /// The reference `SplatArity.tuple_expansion` (`splat_arity.rb`): `args`
+    /// with each splat argument replaced by the elements of the array literal
+    /// its operand writes, or `None` to keep the splat open. The parser records
+    /// a splat operand only when it is an array literal (or one parenthesised
+    /// single-statement array literal, `tuple_operand`), and only when every
+    /// other argument is plain positional; here the operand must type as a
+    /// `Tuple` whose elements are all provably not a `Hash`
+    /// (`ArgumentNodes.provably_not_hash?`), so a splatted `ruby2_keywords`
+    /// hash cannot turn into keywords.
+    fn tuple_expansion(
+        &self,
+        ast: &LoweredAst,
+        args: &[NodeId],
+        splat_operands: &[(usize, NodeId)],
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> Option<Vec<NodeId>> {
+        if args.is_empty() || splat_operands.is_empty() {
+            return None;
+        }
+        let mut expanded = Vec::with_capacity(args.len());
+        let mut splat = splat_operands.iter().peekable();
+        for (index, &arg) in args.iter().enumerate() {
+            if let Some(&&(splat_index, operand)) = splat.peek() {
+                if splat_index == index {
+                    splat.next();
+                    let elements = self.tuple_elements(ast, operand, env, interner)?;
+                    expanded.extend(elements);
+                    continue;
+                }
+                if splat_index < index {
+                    return None;
+                }
+            }
+            expanded.push(arg);
+        }
+        if splat.peek().is_some() {
+            return None;
+        }
+        Some(expanded)
+    }
+
+    /// The elements of a splat's array-literal operand when it types as a
+    /// `Tuple` of provably non-`Hash` elements (`SplatArity.tuple_elements`).
+    fn tuple_elements(
+        &self,
+        ast: &LoweredAst,
+        operand: NodeId,
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> Option<Vec<NodeId>> {
+        let Node::ArrayLit { elements, .. } = ast.get(operand) else {
+            return None;
+        };
+        let ty = self.type_of(ast, operand, env, interner);
+        let Type::Tuple(types) = interner.get(ty) else {
+            return None;
+        };
+        if types.len() != elements.len()
+            || !types
+                .iter()
+                .all(|&element| self.provably_not_hash(element, interner))
+        {
+            return None;
+        }
+        Some(elements.clone())
+    }
+
+    /// The reference `ArgumentNodes.provably_not_hash?` (`argument_nodes.rb`):
+    /// whether no value of `ty` is a `Hash`. Anything unrecognised answers
+    /// `false`, so the splat keeps the open joined answer.
+    fn provably_not_hash(&self, ty: TypeId, interner: &Interner) -> bool {
+        match interner.get(ty) {
+            Type::Constant(_) | Type::Tuple(_) | Type::IntegerRange { .. } => true,
+            Type::Nominal { class, .. } => {
+                let name = self
+                    .index
+                    .class_name_for_id(*class)
+                    .or_else(|| self.source.class_name_for_id(*class))
+                    .map(|name| name.strip_prefix("::").unwrap_or(name));
+                matches!(
+                    name,
+                    Some(
+                        "Integer" | "Float" | "Rational" | "Complex" | "String" | "Symbol"
+                            | "Array" | "Range" | "Regexp" | "NilClass" | "TrueClass"
+                            | "FalseClass" | "Proc"
+                    )
+                )
+            }
+            Type::Union(members) => members
+                .iter()
+                .all(|&member| self.provably_not_hash(member, interner)),
+            Type::Refined { base, .. } | Type::Difference { base, .. } => {
+                self.provably_not_hash(*base, interner)
+            }
+            _ => false,
+        }
+    }
+
     /// The reference `RbsDispatch` answer for a block-free call whose flat
     /// return slot collapsed on a divergent overload set: the one overload
     /// accepting the call's positional arity (or several that all declare the
@@ -5722,6 +5842,7 @@ impl crate::Typer<'_> {
         args_plain_positional: bool,
         args_static_kwhash_tail: bool,
         args_unknown_correspondence: bool,
+        splat_expanded: bool,
         env: &TypeEnv,
         interner: &mut Interner,
     ) -> Option<TypeId> {
@@ -5760,7 +5881,7 @@ impl crate::Typer<'_> {
             arg_classes.push(class);
         }
         let argc = args.len();
-        let matches: Vec<&OverloadSignature> = overloads
+        let mut matches: Vec<&OverloadSignature> = overloads
             .iter()
             .filter(|ov| {
                 !ov.block_required
@@ -5774,7 +5895,21 @@ impl crate::Typer<'_> {
             })
             .collect();
         if matches.is_empty() {
-            return None;
+            // A spelled-out splat call reaches the reference's
+            // `no_match_fallback` like any other call with no matching
+            // overload: the first overload that does not require a block
+            // (receiver-affinity order), else the first declared. Other
+            // non-plain calls keep the existing decline.
+            if !splat_expanded {
+                return None;
+            }
+            let ordered = self.receiver_affinity_order(&overloads, class_name);
+            let fallback = ordered
+                .iter()
+                .find(|ov| !ov.block_required)
+                .or_else(|| ordered.first())
+                .copied()?;
+            matches.push(fallback);
         }
         // The vendored `rbs_shims/enumerable.rbs` overlay adds an unreadable
         // `(2)` overload beside the real one (`each_slice`); prefer the
@@ -5819,7 +5954,8 @@ impl crate::Typer<'_> {
             self.index.class_type_param_names(class_name).unwrap_or(&[]);
         let receiver_args = self.dispatch_receiver_args(interner, recv_ty);
         let mut method_vars: Vec<(&'static str, RbsConstantShape)> = Vec::new();
-        if !first.type_param_names.is_empty()
+        if !splat_expanded
+            && !first.type_param_names.is_empty()
             && class_name == "Hash"
             && !receiver_args.is_empty()
             && self.arg_binding_permitted(class_name, method, DefKind::Instance)

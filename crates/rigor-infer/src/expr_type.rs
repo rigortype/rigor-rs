@@ -854,6 +854,7 @@ impl<'i> Typer<'i> {
                 args_static_kwhash_tail,
                 args_literal_empty_double_splat_tail,
                 args_unknown_correspondence,
+                splat_operands,
                 ..
             } => {
                 let (
@@ -870,6 +871,7 @@ impl<'i> Typer<'i> {
                     args_static_kwhash_tail,
                     args_literal_empty_double_splat_tail,
                     args_unknown_correspondence,
+                    splat_operands,
                 ) = (
                     *r,
                     method.clone(),
@@ -884,6 +886,7 @@ impl<'i> Typer<'i> {
                     *args_static_kwhash_tail,
                     *args_literal_empty_double_splat_tail,
                     *args_unknown_correspondence,
+                    splat_operands.clone(),
                 );
                 if has_block {
                     // Issue #479: `"a".concat("b") { }` — the reference's
@@ -1005,6 +1008,7 @@ impl<'i> Typer<'i> {
                                 args_static_kwhash_tail,
                                 args_literal_empty_double_splat_tail,
                                 args_unknown_correspondence,
+                                &splat_operands,
                                 has_block,
                                 env,
                                 interner,
@@ -1040,6 +1044,7 @@ impl<'i> Typer<'i> {
                             args_static_kwhash_tail,
                             args_literal_empty_double_splat_tail,
                             args_unknown_correspondence,
+                            &splat_operands,
                             has_block,
                             env,
                             interner,
@@ -1055,6 +1060,7 @@ impl<'i> Typer<'i> {
                         args_static_kwhash_tail,
                         args_literal_empty_double_splat_tail,
                         args_unknown_correspondence,
+                        &splat_operands,
                         has_block,
                         env,
                         interner,
@@ -1488,6 +1494,7 @@ impl<'i> Typer<'i> {
                         false,
                         false,
                         false,
+                        &[],
                         false,
                         env,
                         interner,
