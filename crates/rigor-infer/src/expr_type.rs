@@ -5518,13 +5518,22 @@ impl<'i> Typer<'i> {
                 }
             }
 
-            // `h[k]` / `h.fetch(k)` — a single static scalar key. `[]` surfaces
-            // `Constant[nil]` for a missing key; `fetch` declines on a miss (it
-            // would raise `KeyError`).
-            "[]" | "fetch" if args.len() == 1 => {
+            // `h[k]` — the reference ShapeDispatch `hash_lookup` `:[]` arm:
+            // `hash_dig_step` over the key, so a static key surfaces
+            // `Constant[nil]` when missing and a computed key (a splat
+            // argument's untyped slot, a local, ...) on a closed non-empty
+            // shape answers every value plus nil rather than falling through
+            // to `RbsDispatch`'s projection.
+            "[]" if args.len() == 1 => {
+                self.hash_dig_step(&members, open, ast, args[0], env, interner)
+            }
+
+            // `h.fetch(k)` — a single static scalar key; declines on a miss
+            // (it would raise `KeyError`).
+            "fetch" if args.len() == 1 => {
                 let key = self.hash_arg_key(ast, args[0], env, interner)?;
                 let present = members.iter().any(|m| m.key == key);
-                if method == "fetch" && !present && !open {
+                if !present && !open {
                     return None;
                 }
                 Some(self.hash_read_step(&members, open, &key, interner))

@@ -74,6 +74,33 @@ fn splat_of_array_literal_declines_without_a_known_tuple() {
     assert_eq!(last_call_ty(b"[3, 1].fetch(*[0, 9])\n"), "Dynamic[top]");
 }
 
+/// Issue #1519 review F1: a splat key on a `HashShape` receiver keeps the
+/// reference ShapeDispatch `hash_lookup` computed-key answer (every value
+/// plus nil) instead of letting the spelled-out literal key reach RBS
+/// dispatch and bind `V` — so `{a: 1}[*[:b]]` is nil-bearing and silent, not
+/// `1`.
+#[test]
+fn splat_key_on_hash_shape_keeps_the_nil_bearing_shape_answer() {
+    for src in [
+        &b"{a: 1}[*[:a]]\n"[..],
+        &b"{a: 1}[*[:b]]\n"[..],
+        &b"{a: 1}[*[\"a\"]]\n"[..],
+        &b"{a: 1, b: 2}[*[:b]]\n"[..],
+    ] {
+        let ty = last_call_ty(src);
+        assert!(
+            ty.contains("Constant[1]") && ty.contains("nil"),
+            "{:?} -> {ty}",
+            String::from_utf8_lossy(src)
+        );
+    }
+    // `fetch` still spells out and reaches RBS dispatch, matching the oracle.
+    assert_eq!(
+        last_call_ty(b"{a: 1}.fetch(*[:b])\n"),
+        "Constant[1]"
+    );
+}
+
 #[test]
 fn parser_exposes_the_array_literal_splat_operand() {
     let ast = lower(&parse(b"[3, 1].first(*[1])\n"));
