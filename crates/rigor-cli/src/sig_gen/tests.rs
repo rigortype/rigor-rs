@@ -1375,6 +1375,37 @@ fn skip_reasons_follow_candidate_order() {
 }
 
 #[test]
+fn attr_reader_and_accessor_count_untyped_return_skips() {
+    // Oracle (v0.5.1): `class K; attr_reader :x; attr_accessor :y; end`
+    // reports three `sig.skipped.untyped-return` skips — `K#x`, `K#y` and
+    // `K#y=` — in that order, and lists each row in the JSON payload.
+    let (cs, skips) = skips_with_sig(
+        "attr_untyped",
+        "class K\n  attr_reader :x\n  attr_accessor :y\nend\n",
+        "",
+    );
+    assert!(cs.is_empty(), "{cs:?}");
+    assert_eq!(skips, vec![SKIP_UNTYPED_RETURN; 3]);
+
+    // A typed ivar (a literal write in a def body) emits the accessor rather
+    // than skipping it.
+    let (cs, skips) = skips_with_sig(
+        "attr_typed",
+        "class K\n  def initialize\n    @x = \"a\"\n  end\n  attr_reader :x\nend\n",
+        "",
+    );
+    assert_eq!(cs.len(), 1);
+    assert_eq!(cs[0].method_name, "x");
+    assert_eq!(cs[0].rbs, "def x: () -> \"a\"");
+    assert!(skips.is_empty(), "{skips:?}");
+
+    // attr_writer contributes its writer name as an untyped-return skip.
+    let (cs, skips) = skips_with_sig("attr_writer", "class K\n  attr_writer :w\nend\n", "");
+    assert!(cs.is_empty(), "{cs:?}");
+    assert_eq!(skips, vec![SKIP_UNTYPED_RETURN]);
+}
+
+#[test]
 fn module_function_reset_readings() {
     // Each module's def reads: a direct reset ends the mode (`def b`), one in
     // `begin` ends it too but the visibility table keeps the `private` the
