@@ -464,7 +464,6 @@ impl<'i> Typer<'i> {
             Type::Constant(Scalar::Str(name)) => ReadKey::Name(name.clone()),
             _ => return None,
         };
-        let nominal_match_data = self.is_nominal_class(interner, recv_ty, "MatchData");
         let view = if self.last_match_read(ast, receiver, env, interner) {
             let proven = env
                 .get("$~")
@@ -475,13 +474,13 @@ impl<'i> Typer<'i> {
             } else {
                 None
             }
-        } else if nominal_match_data {
-            if let Node::LocalVariableRead { name, .. } = ast.get(receiver) {
-                if crate::match_facts::has_groups_known(env, name) {
-                    Some(GroupView::Local(name.clone()))
-                } else {
-                    None
-                }
+        } else if let Node::LocalVariableRead { name, .. } = ast.get(receiver) {
+            // The reference nil-strips a `MatchData | nil` receiver before
+            // `MatchDataFolding` reads the local's match-call facts, so an
+            // unguarded `m = str.match(re)` local resolves its group view on
+            // the non-nil fragment just like a guarded one.
+            if crate::match_facts::has_groups_known(env, name) {
+                Some(GroupView::Local(name.clone()))
             } else {
                 None
             }

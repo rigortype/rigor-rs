@@ -75,6 +75,29 @@ if m
   m[1].upcase
 end
 
+# Unguarded match-call local reads: the nil-stripped receiver still folds the
+# local's match-call facts (optional/out-of-range String?, required String).
+m_open = "y".match(/(x)?(y)/)
+v_open = m_open[1]
+v_open.nope
+v_open.upcase
+m_open[3].nope
+m_open[3].upcase
+m_open[2].nope
+m_open[0].nope
+m_open[-1].nope
+m_open[1].upcase
+
+m_open_named = "y".match(/(?<o>x)?(?<b>y)/)
+v_open_named = m_open_named[:o]
+v_open_named.nope
+v_open_named.upcase
+m_open_named[:b].nope
+m_open_named[:o].upcase
+
+m_open_regexp = /(x)?(y)/.match("y")
+m_open_regexp[1].upcase
+
 # --- Controls and retraction controls --------------------------------------
 
 if /(a)/ =~ s
