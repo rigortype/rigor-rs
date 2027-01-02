@@ -71,7 +71,8 @@
 //!   path is dead for BOTH tools (an initialize stub stays `(untyped) -> void`),
 //!   so its absence is parity-safe. It ALSO types a value class's members, so
 //!   until then [`meta_class`] renders every member `untyped`;
-//! - `attr_*` reader generation;
+//! - `attr_*` ivar typing beyond the per-file class-ivar pre-pass (cross-file
+//!   writes, observations, mutation widening);
 //! - `TypeElaborator`'s generic-arity fill (`Array` → `Array[untyped]`);
 //! - `Struct.new` / non-core-named `Data.define` constant RECEIVER typing — a
 //!   `Const.new` types to a source class (⇒ qualified) only when `Const` collides
@@ -94,6 +95,7 @@ use rigor_parse::{
 use rigor_types::{ClassId, Interner, Scalar, Type, TypeId};
 
 mod meta_class;
+mod attrs;
 mod generics;
 mod rbs_parse_error;
 mod superclasses;
@@ -1135,6 +1137,11 @@ fn generate_file_with_info(
     for (name, _) in top_level {
         out.push(non_emitted(path, "", &name, "instance", Some(SKIP_TOP_LEVEL_DEF)));
     }
+    // Reference `collect_candidates` appends the attr candidates AFTER every
+    // `def` row: `meta_candidates + candidates_from_defs + collect_attr_candidates`.
+    out.extend(attrs::collect(
+        &ast, path, &layouts, &index, &typer, &fqns, sig_env, &mut interner,
+    ));
     // `live_definitions` (reference): Ruby keeps the LAST certain definer of a
     // `(class, kind, name)` slot, and a def is written only when it survives
     // EVERY slot it defines. A module_function `def u` owns `[instance,u]` and
@@ -1593,7 +1600,7 @@ fn walk_namespace(
                     && matches!(method.as_str(), "attr_reader" | "attr_writer" | "attr_accessor")
                 {
                     for &arg in args {
-                        let Node::SymbolLit { value, .. } = ast.get(arg) else { continue };
+                        let Some(value) = attrs::literal_name(ast, arg) else { continue };
                         let reads = method != "attr_writer";
                         let writes = method != "attr_reader";
                         for (mname, emits) in [(value.clone(), reads), (format!("{value}="), writes)] {
@@ -2079,7 +2086,7 @@ fn collect_conditional_definers(
                 && matches!(method.as_str(), "attr_reader" | "attr_writer" | "attr_accessor")
             {
                 for &arg in args {
-                    let Node::SymbolLit { value, .. } = ast.get(arg) else { continue };
+                    let Some(value) = attrs::literal_name(ast, arg) else { continue };
                     let reads = method != "attr_writer";
                     let writes = method != "attr_reader";
                     for (mname, emits) in [(value.clone(), reads), (format!("{value}="), writes)] {
