@@ -8887,6 +8887,11 @@ impl CoreData {
     }
 
     /// Occurrences of `name` in every retained type of one overload.
+    ///
+    /// The retained fields include `type_param_bounds`, which the reference's
+    /// `variable_count` (over `MethodType#each_type`) does not walk. Counting
+    /// them errs conservative — a bound rewritten to mention the name reads as
+    /// captured (`Dynamic[top]`), a coverage loss, never an FP.
     fn overload_variable_count(ov: &OverloadSignature, name: &str) -> usize {
         let mut count = 0;
         for p in ov
