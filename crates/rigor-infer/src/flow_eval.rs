@@ -3145,9 +3145,11 @@ impl<'i> Typer<'i> {
                     .iter()
                     .filter_map(|(_, node)| node.loop_region_span())
                     .collect();
+                let exited_locals = evaluation.exited_locals.clone();
                 Some(LoopScopes {
                     evaluation,
                     spans,
+                    exited_locals,
                     names,
                     held_names,
                     mutation_names: served_mutations,
@@ -6539,6 +6541,20 @@ impl<'i> Typer<'i> {
                         // Same in-span slice as the folded arm above —
                         // `widen_*`/`drop_*`/`if_scope_join_ty` only ever read
                         // the inside-`span` entries (rigor-rs#424).
+                        let exited_info = self.if_exited_arm(ast, then_body, else_body);
+                        let exited_known: Vec<String> = exited_info
+                            .map(|(arm, _, continuation)| {
+                                let own = crate::exited_arm_locals::own_names(ast, arm);
+                                let continuation_own =
+                                    crate::exited_arm_locals::own_names(ast, continuation);
+                                own.into_iter()
+                                    .filter(|name| {
+                                        env.contains_key(name.as_str())
+                                            || continuation_own.contains(name)
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
                         let live_rebinds: Vec<_> = effects
                             .rebinds_within(span)
                             .filter(|(w, _)| dead.write_reaches(ast, *w, (span.1, span.1)))
@@ -6599,6 +6615,18 @@ impl<'i> Typer<'i> {
                         // must the slot landing (rigor-rs#774).
                         self.widen_mutated_locals(
                             ast, live_mutations, indexed, dead, false, id, span, env, interner,
+                        );
+                        let exited = exited_info.map(|(arm, certain, _)| (arm, certain));
+                        self.bind_if_exited(
+                            ast,
+                            id,
+                            exited,
+                            &exited_known,
+                            env,
+                            effects,
+                            indexed,
+                            dead,
+                            interner,
                         );
                     }
                 }
@@ -6875,6 +6903,82 @@ impl<'i> Typer<'i> {
         if floor {
             self.check_floor_env(ast, interner, id, env, dead, floor_before.as_ref());
         }
+    }
+
+    /// Which arm of an undecided `if`/`unless` exits (`ExitedArmLocals.bind`,
+    /// upstream #3118 / #4091), with the continuation arm for the flat env's
+    /// stale-placeholder cleanup. Precedence: a terminating body with no else,
+    /// a terminating else beside a body, or a body `branch_certainly_exits?`
+    /// beside an else.
+    fn if_exited_arm<'a>(
+        &self,
+        ast: &LoweredAst,
+        then_body: &'a [NodeId],
+        else_body: &'a [NodeId],
+    ) -> Option<(&'a [NodeId], bool, &'a [NodeId])> {
+        if else_body.is_empty()
+            && !then_body.is_empty()
+            && crate::class_narrowing::branch_terminates(self, ast, then_body)
+        {
+            Some((
+                then_body,
+                crate::class_narrowing::branch_certainly_exits(self, ast, then_body),
+                &[],
+            ))
+        } else if !then_body.is_empty()
+            && !else_body.is_empty()
+            && crate::class_narrowing::value_branch_terminates(self, ast, else_body)
+        {
+            Some((
+                else_body,
+                crate::class_narrowing::branch_certainly_exits(self, ast, else_body),
+                then_body,
+            ))
+        } else if !else_body.is_empty()
+            && crate::class_narrowing::branch_certainly_exits(self, ast, then_body)
+        {
+            Some((then_body, true, else_body))
+        } else {
+            None
+        }
+    }
+
+    /// The exited-arm binding of an undecided `if`/`unless` (`ExitedArmLocals.bind`,
+    /// upstream #3118 / #4091). The names the arm alone declares read `nil`
+    /// when it certainly exits, and `arm_type | nil` when only its `Bot` type
+    /// terminated it (a `bot`-typed helper). Names the continuation already
+    /// binds keep their binding; a re-entrant branch
+    /// (`ReentrantBranches.straight?`) binds nothing.
+    #[allow(clippy::too_many_arguments)]
+    fn bind_if_exited(
+        &self,
+        ast: &LoweredAst,
+        id: NodeId,
+        exited: Option<(&[NodeId], bool)>,
+        known: &[String],
+        env: &mut TypeEnv,
+        effects: &FlowEffects,
+        indexed: &IndexedFlow,
+        dead: &crate::dead::DeadPositions,
+        interner: &mut Interner,
+    ) {
+        let Some((arm, certain)) = exited else {
+            return;
+        };
+        let own = crate::exited_arm_locals::own_names(ast, arm);
+        let untyped = interner.untyped();
+        for name in &own {
+            if !known.contains(name)
+                && env.get(name.as_str()) == Some(&untyped)
+            {
+                env.remove(name.as_str());
+            }
+        }
+        let mut arm_env = env.clone();
+        self.bind_live_arm_stmts(ast, arm, &[], &mut arm_env, effects, indexed, dead, interner);
+        crate::exited_arm_locals::bind_env(
+            self, ast, id, arm, env, &arm_env, certain, interner,
+        );
     }
 
     /// The post-`if` binding of `name` for an undecided `if`/`unless`
@@ -9246,9 +9350,12 @@ impl<'i> Typer<'i> {
         // a `case`/`when` without `else` adds the no-match arm — every
         // test ran on it, and its scope is the entry unchanged.
         let mut live: Vec<(&[NodeId], usize)> = Vec::with_capacity(bodies.len() + 1);
+        let mut exited_arms: Vec<&[NodeId]> = Vec::new();
         for (i, arm) in bodies.iter().enumerate() {
             if !crate::class_narrowing::value_branch_terminates(self, ast, arm) {
                 live.push((*arm, (i + 1).min(test_regions.len())));
+            } else {
+                exited_arms.push(*arm);
             }
         }
         if !has_else && all_when {
@@ -9264,6 +9371,7 @@ impl<'i> Typer<'i> {
             if !has_else && all_when {
                 live.push((&[], test_regions.len()));
             }
+            exited_arms.clear();
         }
         let mut arm_envs: Vec<TypeEnv> = Vec::with_capacity(live.len());
         for &(arm, tests) in &live {
@@ -9304,6 +9412,28 @@ impl<'i> Typer<'i> {
         // declines.
         if self.case_may_exhaust_subject(ast, id) {
             Self::widen_names(env, &marks.changed_within(cspan), interner);
+        }
+        // Issue #3118 / #4091 — `join_case_branch_scopes` binds the locals
+        // only an exited clause declares after the live-scope reduce
+        // (`ExitedArmLocals.bind`). A name the continuation already binds
+        // keeps its binding; a re-entrant `case` binds nothing.
+        let untyped = interner.untyped();
+        for arm in exited_arms {
+            let own = crate::exited_arm_locals::own_names(ast, arm);
+            for name in &own {
+                if !seed.contains_key(name.as_str())
+                    && !arm_envs.iter().any(|ae| ae.contains_key(name.as_str()))
+                    && env.get(name.as_str()) == Some(&untyped)
+                {
+                    env.remove(name.as_str());
+                }
+            }
+            let certain = crate::class_narrowing::branch_certainly_exits(self, ast, arm);
+            let mut arm_env = seed.clone();
+            self.bind_live_arm_stmts(ast, arm, &[], &mut arm_env, effects, indexed, dead, interner);
+            crate::exited_arm_locals::bind_env(
+                self, ast, id, arm, env, &arm_env, certain, interner,
+            );
         }
     }
 
@@ -11376,6 +11506,10 @@ pub(crate) struct LoopScopes {
     /// elements, frame-call scopes): the evaluator's pre-floor binding must
     /// not override a floored legacy binding at the splice.
     held_names: std::collections::HashSet<String>,
+    /// `(branch span, name)` of every local `ExitedArmLocals.bind` bound in
+    /// the evaluator (`Evaluation.exited_locals`), so the def-body splice can
+    /// serve the hoisted `nil` / `arm_type | nil` binding.
+    exited_locals: Vec<(rigor_parse::Span, String)>,
     /// S11c (#1151): the mutation-content names inside `names` — served at
     /// splice sites only when the evaluator binding carries content evidence
     /// ([`crate::Typer::content_evidenced`]). Empty when the switch is off or
@@ -12589,6 +12723,21 @@ impl CheckFlow {
                 continue;
             }
             if scope.local_declined(&name) {
+                continue;
+            }
+            // Issue #3118 / #4091 — a local an exited branch arm alone binds
+            // reads `nil` (or `arm_type | nil` for a `bot`-typed helper) on
+            // the surviving path; the def-body splice normally drops `nil`
+            // constants, so serve an exited-arm binding explicitly.
+            let exited_here = crate::exited_arm_locals::is_nil_or_nil_union(interner, ty)
+                && scopes.exited_locals.iter().any(|(branch_span, exited_name)| {
+                    exited_name == &name
+                        && def.0 <= branch_span.0
+                        && branch_span.1 <= def.1
+                        && branch_span.1 <= site.0
+                });
+            if exited_here {
+                env.insert(std::rc::Rc::from(name.as_str()), ty);
                 continue;
             }
             let mutation_name = scopes
