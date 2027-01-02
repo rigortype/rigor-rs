@@ -709,7 +709,6 @@ impl<'i> Typer<'i> {
                 ..
             } => self.logical_value_type(
                 ast,
-                id,
                 *left,
                 *right,
                 *is_and,
@@ -764,7 +763,6 @@ impl<'i> Typer<'i> {
     fn logical_value_type(
         &self,
         ast: &LoweredAst,
-        _id: NodeId,
         left: NodeId,
         right: NodeId,
         is_and: bool,
@@ -1676,7 +1674,7 @@ impl<'i> Typer<'i> {
             // the left edge, a precision that only ever widens the join —
             // the safe side.
             Node::Logical { left, right, is_and, .. } => self.logical_value_type(
-                ast, id, *left, *right, *is_and, env, None, None, interner,
+                ast, *left, *right, *is_and, env, None, None, interner,
             ),
             // An `if`/`unless`/ternary AS AN EXPRESSION evaluates to the union of
             // its branch values (reference `type_of_if`): each branch's tail

@@ -6693,7 +6693,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         // A dead RHS is still evaluated and its scope still joins; only its
         // value is omitted (`:4407-4410`). `dead_operand_side` picks the
         // proven operand, else the two fragments join.
-        let result_type = match self.dead_operand_side(node, left, left_type, &left_scope, is_and) {
+        let result_type = match self.dead_operand_side(left, left_type, &left_scope, is_and) {
             Some(crate::certainty_gate::DeadOperandSide::Left) => skipped_type,
             Some(crate::certainty_gate::DeadOperandSide::Right) => right_type,
             None => combinator_union(self.interner, skipped_type, right_type),
@@ -7000,7 +7000,6 @@ impl<'a, 'i> Evaluator<'a, 'i> {
     /// variable read).
     fn dead_operand_side(
         &mut self,
-        _node: NodeId,
         left: NodeId,
         left_type: TypeId,
         left_scope: &Scope,
@@ -11216,6 +11215,60 @@ end
         assert!(
             has_constant_str(&interner, x, "s"),
             "the sigilled op-write binds its result: {:?}",
+            interner.get(x)
+        );
+    }
+
+    /// v0.5.1 Phase 4.2 (#1521 / upstream #3957) —
+    /// `StatementEvaluator#compound_result_type`: a proven Constant old value
+    /// whose falsey fragment is Bot answers the narrowed current on `||=`.
+    #[test]
+    fn local_or_write_proven_constant_answers_old_value() {
+        let (interner, _ast, evaluation) = evaluate_source("x = 1\nx ||= \"s\"\n");
+        let x = local_type(&evaluation, "x").expect("x bound");
+        assert!(
+            matches!(interner.get(x), Type::Constant(Scalar::Int(1))),
+            "proven ||= answers the old value alone: {:?}",
+            interner.get(x)
+        );
+    }
+
+    /// The `&&=` twin: a proven Constant old value with a Bot truthy
+    /// fragment answers the falsey fragment (`nil`), not `nil | rhs`.
+    #[test]
+    fn local_and_write_proven_falsey_constant_answers_old_value() {
+        let (interner, _ast, evaluation) = evaluate_source("x = nil\nx &&= \"s\"\n");
+        let x = local_type(&evaluation, "x").expect("x bound");
+        assert!(
+            matches!(interner.get(x), Type::Constant(Scalar::Nil)),
+            "proven &&= answers the falsey old value alone: {:?}",
+            interner.get(x)
+        );
+    }
+
+    /// A proven Constant old value whose falsey fragment is Bot answers the
+    /// RHS alone on `&&=`.
+    #[test]
+    fn local_and_write_proven_truthy_constant_answers_rhs() {
+        let (interner, _ast, evaluation) = evaluate_source("x = 1\nx &&= \"s\"\n");
+        let x = local_type(&evaluation, "x").expect("x bound");
+        assert!(
+            matches!(interner.get(x), Type::Constant(Scalar::Str(s)) if s == "s"),
+            "proven &&= answers the RHS alone: {:?}",
+            interner.get(x)
+        );
+    }
+
+    /// An optimistic old binding is not proven: the `||=` keeps the RHS in
+    /// the answer (the `H[k] || k` control).
+    #[test]
+    fn local_or_write_optimistic_old_value_keeps_the_rhs() {
+        let (interner, _ast, evaluation) =
+            evaluate_source("h = { a: 1, b: 1 }\nk = gets\nx = h[k]\nx ||= \"s\"\n");
+        let x = local_type(&evaluation, "x").expect("x bound");
+        assert!(
+            !matches!(interner.get(x), Type::Constant(Scalar::Int(1))),
+            "an optimistic old value must not drop the RHS: {:?}",
             interner.get(x)
         );
     }
