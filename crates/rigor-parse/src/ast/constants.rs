@@ -472,6 +472,16 @@ pub struct ConstWrite {
     pub rooted: bool,
     /// A dynamic target contributes only a last-segment publication veto.
     pub dynamic: bool,
+    /// A `self::`-anchored path target (`self::X`, `self::A::B`) — the
+    /// reference's `constant_path_write_name` resolves it against the
+    /// enclosing `self` rather than the dynamic wildcard.
+    pub self_anchored: bool,
+    /// The number of segments of a `self::`-anchored target's tail (`1` for
+    /// `self::X`, `2` for `self::A::B`); `0` for every other write.
+    pub self_anchored_tail_segments: usize,
+    /// A `self::`-anchored target written under an unnameable cref
+    /// (`class << self`), which the reference's constant-write census skips.
+    pub self_anchored_singleton: bool,
     /// A bare write below a header whose cref this census cannot name reliably.
     pub uncertain_bare: bool,
     /// Compound and destructuring writes can veto publication but do not
@@ -637,6 +647,9 @@ pub(crate) fn collect_const_writes(root: &PrismNode<'_>) -> Vec<ConstWrite> {
                 is_path: false,
                 rooted: false,
                 dynamic: false,
+                self_anchored: false,
+                self_anchored_tail_segments: 0,
+                self_anchored_singleton: false,
                 uncertain_bare: self.uncertain_cref,
                 plain,
                 literal,
@@ -686,6 +699,14 @@ pub(crate) fn collect_const_writes(root: &PrismNode<'_>) -> Vec<ConstWrite> {
         fn path(&mut self, target: &PrismNode<'_>, plain: bool, literal: Option<ConstWriteLiteral>) {
             let strict = constant_path::qualified_name_or_nil(target);
             let dynamic = strict.is_none();
+            let self_anchored = constant_path::self_anchored(target);
+            let self_anchored_tail_segments = if self_anchored {
+                ConstPathChain::collect(target)
+                    .map(|chain| chain.segments().count())
+                    .unwrap_or(0)
+            } else {
+                0
+            };
             if let Some(name) = strict.or_else(|| constant_node_name(target)) {
                 self.out.push(ConstWrite {
                     prefix: self.prefix.clone(),
@@ -693,6 +714,9 @@ pub(crate) fn collect_const_writes(root: &PrismNode<'_>) -> Vec<ConstWrite> {
                     is_path: true,
                     rooted: constant_path::rooted(target),
                     dynamic,
+                    self_anchored,
+                    self_anchored_tail_segments,
+                    self_anchored_singleton: self_anchored && self.uncertain_cref,
                     uncertain_bare: false,
                     plain,
                     literal,
@@ -772,7 +796,9 @@ pub(crate) fn collect_const_writes(root: &PrismNode<'_>) -> Vec<ConstWrite> {
                 // last-segment veto rather than attributing it to a guess.
                 self.out.push(ConstWrite {
                     prefix: Vec::new(), name: constant_string(name.as_slice()),
-                    is_path: true, rooted: false, dynamic: true, uncertain_bare: false,
+                    is_path: true, rooted: false, dynamic: true,
+                    self_anchored: false, self_anchored_tail_segments: 0,
+                    self_anchored_singleton: false, uncertain_bare: false,
                     plain: false, literal: None,
                 });
             }

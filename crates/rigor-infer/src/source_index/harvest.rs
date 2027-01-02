@@ -609,6 +609,12 @@ impl SourceIndex {
             for w in ast.const_writes() {
                 if w.is_path {
                     if w.dynamic {
+                        if w.self_anchored
+                            && (w.self_anchored_singleton
+                                || (w.prefix.is_empty() && w.self_anchored_tail_segments <= 1))
+                        {
+                            continue;
+                        }
                         record_nested_segment(&mut nested_segments, &format!("*::{}", w.name));
                     } else {
                         record_nested_segment(&mut nested_segments, &w.name);
