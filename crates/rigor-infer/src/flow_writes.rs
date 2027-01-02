@@ -3614,6 +3614,7 @@ pub(crate) fn widen_flow_writes<'w>(
     for (wspan, name) in writes {
         if span.0 <= wspan.0 && wspan.1 <= span.1 {
             env.insert(Rc::from(name.as_str()), u);
+            crate::match_facts::drop_local(env, name);
         }
     }
 }
@@ -3676,6 +3677,15 @@ pub(crate) fn join_flow_envs(a: &TypeEnv, b: &TypeEnv, interner: &mut Interner) 
     let u = interner.untyped();
     let mut out = TypeEnv::with_capacity(a.len());
     for (k, av) in a {
+        if crate::match_facts::is_fact_key(k) {
+            // A local match fact survives only when both arms hold it.
+            if let Some(bv) = b.get(k) {
+                if bv == av {
+                    out.insert(k.clone(), *av);
+                }
+            }
+            continue;
+        }
         let v = match b.get(k) {
             Some(bv) if bv == av => *av,
             _ => u,
@@ -3683,7 +3693,7 @@ pub(crate) fn join_flow_envs(a: &TypeEnv, b: &TypeEnv, interner: &mut Interner) 
         out.insert(k.clone(), v);
     }
     for k in b.keys() {
-        if !a.contains_key(k) {
+        if !a.contains_key(k) && !crate::match_facts::is_fact_key(k) {
             out.insert(k.clone(), u);
         }
     }

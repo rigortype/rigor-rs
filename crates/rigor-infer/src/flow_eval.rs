@@ -1483,6 +1483,22 @@ impl<'i> Typer<'i> {
                 }
             }
         }
+        // A local match fact an arm dropped (a non-match rebind) cannot
+        // survive the join, even when no arm carries a replacement key.
+        let stale_facts: Vec<Rc<str>> = env
+            .keys()
+            .filter(|name| {
+                let key: &str = name;
+                crate::match_facts::is_fact_key(key)
+                    && arm_envs
+                        .iter()
+                        .any(|ae| ae.get(key).is_none())
+            })
+            .cloned()
+            .collect();
+        for name in stale_facts {
+            env.remove(&*name);
+        }
         for name in bound {
             // A `\u{1f}`-keyed synthetic record — an indexed narrowing —
             // intersects on PRESENCE like the reference's `join_bindings`:
@@ -3708,6 +3724,15 @@ impl<'i> Typer<'i> {
                     env.insert(std::rc::Rc::from(name.as_str()), ty);
                     touched.push(name.as_str());
                 }
+                // Local match-call facts on a Scope-served binder are
+                // authoritative for the site too.
+                let facts = scope.match_fact_entries_for(name);
+                if !facts.is_empty() {
+                    env.retain(|key, _| !crate::match_facts::is_fact_key_for(key, name));
+                    for (fact, fact_ty) in facts {
+                        env.insert(std::rc::Rc::from(fact.as_str()), fact_ty);
+                    }
+                }
             }
         }
         // S10: inside or downstream of a modeled exception construct, the
@@ -4922,6 +4947,7 @@ impl<'i> Typer<'i> {
                 let u = interner.untyped();
                 env.insert(Rc::from(name.as_str()), u);
                 drop_indexed_narrowings(env, name);
+                crate::match_facts::drop_local(env, name);
             }
         }
         for (wspan, name, method, drop_key) in &flow.effects.mutations {
@@ -9038,6 +9064,20 @@ impl<'i> Typer<'i> {
                 }
             }
         }
+        let stale_facts: Vec<Rc<str>> = env
+            .keys()
+            .filter(|name| {
+                let key: &str = name;
+                crate::match_facts::is_fact_key(key)
+                    && arm_envs
+                        .iter()
+                        .any(|ae| ae.get(key).is_none())
+            })
+            .cloned()
+            .collect();
+        for name in stale_facts {
+            env.remove(&*name);
+        }
         for name in bound {
             if skip.iter().any(|s| s.as_str() == name) {
                 continue;
@@ -10747,7 +10787,25 @@ impl<'i> Typer<'i> {
                 }
                 let (name, value) = (name.clone(), *value);
                 let ty = self.type_of(ast, value, env, interner);
+                let match_pattern = if matches!(ast.get(value), Node::Call { .. }) {
+                    self.match_call_pattern_node(ast, value, env, interner)
+                } else {
+                    None
+                };
                 drop_indexed_narrowings(env, &name);
+                crate::match_facts::drop_local(env, &name);
+                if let Some((source, extended)) = match_pattern {
+                    if let Some(analysis) = crate::regex_groups::analyze(&source, extended) {
+                        if analysis.count.is_some() {
+                            crate::match_facts::set_facts(
+                                env,
+                                &name,
+                                &analysis,
+                                interner.untyped(),
+                            );
+                        }
+                    }
+                }
                 env.insert(Rc::from(name.as_str()), ty);
             }
             Node::MultiWrite { targets, value, .. } => {
@@ -10759,6 +10817,7 @@ impl<'i> Typer<'i> {
                         continue;
                     }
                     drop_indexed_narrowings(env, &name);
+                    crate::match_facts::drop_local(env, &name);
                     env.insert(Rc::from(name.as_str()), ty);
                 }
             }
@@ -10790,6 +10849,7 @@ impl<'i> Typer<'i> {
                     None => interner.untyped(),
                 };
                 drop_indexed_narrowings(env, &name);
+                crate::match_facts::drop_local(env, &name);
                 env.insert(Rc::from(name.as_str()), new_ty);
             }
             // `h[k] op= v` — a compound index write binds no LOCAL name, but a
@@ -11482,12 +11542,80 @@ fn scope_binder_names(ast: &LoweredAst, effects: &FlowEffects) -> HashSet<String
         }
     }
 
+    fn reads_match_derived(
+        ast: &LoweredAst,
+        id: NodeId,
+        match_locals: &HashSet<String>,
+    ) -> bool {
+        match ast.get(id) {
+            Node::Definition { .. } | Node::ClassDef { .. } | Node::ModuleDef { .. } | Node::Lambda { .. } => false,
+            Node::VariableRead { name, .. } => crate::scope::is_match_data_global(name),
+            Node::Call {
+                receiver,
+                method,
+                args,
+                has_block: false,
+                ..
+            } => {
+                if method == "last_match" {
+                    return true;
+                }
+                if method == "match"
+                    && (receiver.is_some_and(|r| matches!(ast.get(r), Node::RegexpLit { .. }))
+                        || args.iter().any(|&a| matches!(ast.get(a), Node::RegexpLit { .. })))
+                {
+                    return true;
+                }
+                if method == "[]" {
+                    if let Some(Node::LocalVariableRead { name, .. }) =
+                        receiver.and_then(|r| Some(ast.get(r)))
+                    {
+                        if match_locals.contains(name) {
+                            return true;
+                        }
+                    }
+                }
+                receiver
+                    .is_some_and(|r| reads_match_derived(ast, r, match_locals))
+                    || args
+                        .iter()
+                        .any(|&a| reads_match_derived(ast, a, match_locals))
+            }
+            Node::LocalVariableRead { .. } => false,
+            shaped => crate::evaluator::children_of(shaped)
+                .into_iter()
+                .any(|child| reads_match_derived(ast, child, match_locals)),
+        }
+    }
+
     // Index-write receivers are already governed by the legacy indexed-flow
     // splice; treating them as S13 binders would overwrite its `[]=` widening.
     let index_writes: HashSet<_> = ast
         .iter()
         .filter_map(|(_, node)| match node {
             Node::IndexWrite { span, .. } => Some(*span),
+            _ => None,
+        })
+        .collect();
+    let match_locals: HashSet<String> = ast
+        .iter()
+        .filter_map(|(_, node)| match node {
+            Node::LocalVariableWrite { name, value, .. }
+                if matches!(
+                    ast.get(*value),
+                    Node::Call {
+                        receiver,
+                        method,
+                        args,
+                        has_block: false,
+                        ..
+                    } if method == "match"
+                        && (receiver.is_some_and(|r| matches!(ast.get(r), Node::RegexpLit { .. }))
+                            || args.iter().any(|&a| matches!(ast.get(a), Node::RegexpLit { .. })))
+                ) =>
+            {
+                Some(name.clone())
+            }
             _ => None,
         })
         .collect();
@@ -11555,6 +11683,7 @@ fn scope_binder_names(ast: &LoweredAst, effects: &FlowEffects) -> HashSet<String
                     || effects.mutations.iter().any(|(span, _, _, _)| {
                         value_span.0 <= span.0 && span.1 <= value_span.1
                     })
+                    || reads_match_derived(ast, *value, &match_locals)
                 {
                     names.insert(name.clone());
                 }

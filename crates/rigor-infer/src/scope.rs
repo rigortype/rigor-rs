@@ -286,7 +286,13 @@ pub(crate) fn is_match_data_global(name: &str) -> bool {
     };
     let mut bytes = rest.bytes();
     match bytes.next() {
-        Some(b'~' | b'&' | b'`' | b'\'' | b'+') => bytes.next().is_none(),
+        Some(b'~') => {
+            let tail = &rest[1..];
+            tail.is_empty()
+                || tail == "()"
+                || (tail.len() >= 2 && tail.starts_with('[') && tail.ends_with(']'))
+        }
+        Some(b'&' | b'`' | b'\'' | b'+') => bytes.next().is_none(),
         Some(b'1'..=b'9') => bytes.all(|b| b.is_ascii_digit()),
         _ => false,
     }
@@ -718,14 +724,58 @@ impl Scope {
     }
 
     /// A guard narrowing rebinds the local's TYPE only: the collection
-    /// carrier the legacy collection-shape env keeps is untouched.
+    /// carrier the legacy collection-shape env keeps is untouched, and the
+    /// local's match-call facts survive (`RegexMatch.carry_match_facts`).
     pub(crate) fn with_narrowed_local(&self, name: &str, ty: TypeId) -> Self {
         let saved = self.collection_class(name);
-        let narrowed = self.with_local(name, ty);
-        match saved {
-            Some(class) => narrowed.with_collection_class(name, class),
-            None => narrowed,
+        let facts: Vec<(Name, TypeId)> = self
+            .fields
+            .globals
+            .iter()
+            .filter(|(key, _)| crate::match_facts::is_fact_key_for(key, name))
+            .map(|(key, &value)| (key.clone(), value))
+            .collect();
+        let mut narrowed = self.with_local(name, ty);
+        if let Some(class) = saved {
+            narrowed = narrowed.with_collection_class(name, class);
         }
+        for (key, value) in facts {
+            let key_str: &str = &key;
+            narrowed = narrowed.with_global(key_str, value);
+        }
+        narrowed
+    }
+
+    /// Record the local match-call group facts `facts` (`RegexMatch.
+    /// match_call_facts`) for the local `name`, carried in the globals map
+    /// under reserved `\u{1f}match:` keys so `type_env` and joins see them.
+    pub(crate) fn with_match_facts(&self, name: &str, facts: &[String], ty: TypeId) -> Self {
+        let mut fields = (*self.fields).clone();
+        fields
+            .globals
+            .retain(|key, _| !crate::match_facts::is_fact_key_for(key, name));
+        fields
+            .global_stamps
+            .retain(|key, _| !crate::match_facts::is_fact_key_for(key, name));
+        for fact in facts {
+            let key: Name = crate::match_facts::fact_key(name, fact).into();
+            fields.globals.insert(key.clone(), ty);
+            fields.global_stamps.insert(key, WriteStamp::next());
+        }
+        Self {
+            interner_uid: self.interner_uid,
+            fields: Rc::new(fields),
+        }
+    }
+
+    /// The reserved match-fact entries for the local `name`.
+    pub(crate) fn match_fact_entries_for(&self, name: &str) -> Vec<(String, TypeId)> {
+        self.fields
+            .globals
+            .iter()
+            .filter(|(key, _)| crate::match_facts::is_fact_key_for(key, name))
+            .map(|(key, &ty)| (key.to_string(), ty))
+            .collect()
     }
 
     /// `Scope#with_mutated_local` (scope.rb:930): rebind `name` for an
@@ -2316,6 +2366,12 @@ impl ScopeFields {
         for name in names {
             let local = Var::Local(name.clone());
             if !keep_marks {
+                fields
+                    .globals
+                    .retain(|key, _| !crate::match_facts::is_fact_key_for(key, name));
+                fields
+                    .global_stamps
+                    .retain(|key, _| !crate::match_facts::is_fact_key_for(key, name));
                 let had_declaration_mark = fields.declaration_sourced.sourced.contains(&local)
                     || fields.declaration_sourced.gradual_narrowings.contains(name);
                 let mut declaration_changed = false;

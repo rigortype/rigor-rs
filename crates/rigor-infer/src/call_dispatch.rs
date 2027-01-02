@@ -756,6 +756,43 @@ impl<'i> Typer<'i> {
         let recv_ty =
             receiver_override.unwrap_or_else(|| self.type_of(ast, receiver, env, interner));
 
+        // `String#match` / `Symbol#match` / `Regexp#match` (block-free): the
+        // reference's RBS overload selector answers `MatchData?`; the flat
+        // return slot collapses on the block overload's `T?`, so answer the
+        // block-free arity here for a readable literal pattern (coverage
+        // only — anywhere else the call keeps its decline).
+        if method == "match"
+            && args_plain_positional
+            && !self.source.project_defines_method_name(method)
+            && self
+                .match_call_pattern_parts(
+                    ast,
+                    receiver,
+                    method,
+                    args,
+                    args_plain_positional,
+                    false,
+                    env,
+                    interner,
+                )
+                .is_some()
+        {
+            let match_data = self.nominal_or_untyped("MatchData", interner);
+            let nil = interner.nil();
+            return rigor_types::Algebra::union(interner, &[match_data, nil]);
+        }
+
+        // `MatchDataFolding` (match_data_folding.rb:48): `$~[key]` /
+        // `Regexp.last_match[key]` on the frame's proven match and
+        // `m[key]` on a local carrying the matched pattern's group facts.
+        if method == "[]" && args_plain_positional {
+            if let Some(ty) =
+                self.match_data_group_read(ast, receiver, recv_ty, method, args, env, interner)
+            {
+                return ty;
+            }
+        }
+
         // `Random.new.rand(...)` instance dispatch: the flat RBS return slot
         // collapses the divergent `Random#rand` overloads, so select the
         // overload by the argument shape (literal Range endpoints,

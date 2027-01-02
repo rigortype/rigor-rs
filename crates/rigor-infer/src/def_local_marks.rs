@@ -1087,6 +1087,7 @@ impl<'i> Typer<'i> {
         let untyped = interner.untyped();
         for n in names {
             env.insert(Rc::from(n.as_str()), untyped);
+            crate::match_facts::drop_local(env, n);
         }
     }
 
@@ -1096,6 +1097,7 @@ impl<'i> Typer<'i> {
         for t in env.values_mut() {
             *t = untyped;
         }
+        env.retain(|name, _| !crate::match_facts::is_fact_key(name));
     }
 
     /// The spans of the bodies the replay itself walks inside statement

@@ -34,6 +34,21 @@ enum Endpoint {
     Float(f64),
 }
 
+/// The match whose group facts a `MatchData#[]` read resolves through: the
+/// frame's proven `$~` (its `$~()`/`$~[key]` globals) or a local carrying
+/// match-call facts.
+enum GroupView {
+    Frame,
+    Local(String),
+}
+
+/// A `MatchData#[]` key: a constant Integer (possibly negative) or a
+/// constant String/Symbol group name.
+enum ReadKey {
+    Index(i64),
+    Name(String),
+}
+
 impl Endpoint {
     fn to_f(self) -> f64 {
         match self {
@@ -206,19 +221,23 @@ impl<'i> Typer<'i> {
         Some(self.nominal_or_untyped(class, interner))
     }
 
-    /// `RegexpFolding.fold_last_match` (regexp_folding.rb:89):
+    /// `RegexpFolding.fold_last_match` (regexp_folding.rb:91):
     /// `Regexp.last_match` reads the same match-data slot `$~` tracks, so on
     /// a proven-match edge (the flow engine narrowed `$~` to a non-nil
     /// `MatchData`) the call resolves through it: `MatchData` for the 0-arg
-    /// form; `String` for `(N)` when the tracked `$N` is one (the group is
-    /// unconditional on every successful match), `String | nil` when it is
-    /// not. `None` — the RBS tier's `MatchData?` / `String?` — whenever `$~`
-    /// is not a proven match (`proven_match?`, regexp_folding.rb:105: only a
-    /// `Nominal[MatchData]` proves one; a bare `MatchData?`, `nil` or
-    /// `Dynamic` does not), so this never invents a match. Mirrors the
-    /// global's narrowing exactly, and rides the same
-    /// `Scope#forget_match_globals` invalidation because it reads the same
-    /// binding. A splat or multi-arg call declines (`args.size != 1`).
+    /// form; for `(N)` a value-pinned positive Integer reads the matching
+    /// `$N` global — `String` when the group is unconditional on every
+    /// successful match, `nil` when no match ever sets it (inside a negative
+    /// lookaround), `String | nil` when it is not; for `(:name)` /
+    /// `("name")` the frame's `$~()` count and `$~[key]` slots
+    /// (`frame_group_view`, `group_read_type`). `None` — the RBS tier's
+    /// `MatchData?` / `String?` — whenever `$~` is not a proven match
+    /// (`proven_match?`, regexp_folding.rb:107: only a `Nominal[MatchData]`
+    /// proves one; a bare `MatchData?`, `nil` or `Dynamic` does not), so this
+    /// never invents a match. Mirrors the global's narrowing exactly, and
+    /// rides the same `Scope#forget_match_globals` invalidation because it
+    /// reads the same binding. A splat or multi-arg call declines
+    /// (`args.size != 1`).
     pub(crate) fn fold_last_match(
         &self,
         ast: &LoweredAst,
@@ -239,7 +258,7 @@ impl<'i> Typer<'i> {
         let proven = env
             .get("$~")
             .copied()
-            .is_some_and(|ty| self.index.class_name_of(interner, ty) == Some("MatchData"));
+            .is_some_and(|ty| self.is_nominal_class(interner, ty, "MatchData"));
         if args.is_empty() {
             let match_data = self.nominal_or_untyped("MatchData", interner);
             return if proven {
@@ -252,30 +271,383 @@ impl<'i> Typer<'i> {
         if args.len() != 1 || !args_plain_positional {
             return None;
         }
-        let string = self.nominal_or_untyped("String", interner);
-        // `fold_last_match_group` (regexp_folding.rb:113): on a proven match
-        // a value-pinned positive Integer N reads the matching `$N` global —
-        // `String` when the group is unconditional on every successful
-        // match, `String | nil` when it is not. Every other 1-arity call
-        // defers to RBS's `String?`.
-        let refined = if proven {
+        if proven {
             let arg_ty = self.type_of(ast, args[0], env, interner);
-            match interner.get(arg_ty) {
+            let key = match interner.get(arg_ty) {
                 Type::Constant(Scalar::Int(n)) if *n > 0 => {
-                    let group = env.get(format!("${n}").as_str()).copied();
-                    matches!(group, Some(group)
-                        if self.index.class_name_of(interner, group) == Some("String"))
+                    let n = *n;
+                    let string = self.nominal_or_untyped("String", interner);
+                    let nil = interner.nil();
+                    if let Some(group) = env.get(format!("${n}").as_str()).copied() {
+                        if self.is_nominal_class(interner, group, "String") {
+                            return Some(string);
+                        }
+                        if matches!(interner.get(group), Type::Constant(Scalar::Nil)) {
+                            return Some(nil);
+                        }
+                    }
+                    return Some(rigor_types::Algebra::union(interner, &[string, nil]));
                 }
-                _ => false,
+                Type::Constant(Scalar::Sym(name)) => Some(ReadKey::Name(name.clone())),
+                Type::Constant(Scalar::Str(name)) => Some(ReadKey::Name(name.clone())),
+                _ => None,
+            };
+            if let Some(key) = key {
+                if let Some(ty) = self.read_group_from_view(
+                    GroupView::Frame,
+                    key,
+                    env,
+                    interner,
+                ) {
+                    return Some(ty);
+                }
             }
-        } else {
-            false
-        };
-        if refined {
-            return Some(string);
         }
+        let string = self.nominal_or_untyped("String", interner);
         let nil = interner.nil();
         Some(rigor_types::Algebra::union(interner, &[string, nil]))
+    }
+
+    /// Whether `ty` is the exact bare `Nominal[class_name]` the reference's
+    /// group-slot comparisons read.
+    fn is_nominal_class(&self, interner: &Interner, ty: TypeId, class_name: &str) -> bool {
+        match interner.get(ty) {
+            Type::Nominal { class, args } if args.is_empty() => self
+                .index
+                .class_name_for_id(*class)
+                .or_else(|| self.source.class_name_for_id(*class))
+                == Some(class_name),
+            _ => false,
+        }
+    }
+
+    fn is_maybe_string(&self, interner: &Interner, ty: TypeId) -> bool {
+        let Type::Union(members) = interner.get(ty) else {
+            return false;
+        };
+        if members.len() != 2 {
+            return false;
+        }
+        let mut string = false;
+        let mut nil = false;
+        for &member in members {
+            if self.is_nominal_class(interner, member, "String") {
+                string = true;
+            } else if matches!(interner.get(member), Type::Constant(Scalar::Nil)) {
+                nil = true;
+            }
+        }
+        string && nil
+    }
+
+    /// `RegexpFolding.slot_status` (regexp_folding.rb:150): the status a
+    /// `$~[key]` slot's bound type encodes.
+    fn slot_status(&self, interner: &Interner, ty: TypeId) -> Option<crate::regex_groups::Status> {
+        if self.is_nominal_class(interner, ty, "String") {
+            Some(crate::regex_groups::Status::Required)
+        } else if self.is_maybe_string(interner, ty) {
+            Some(crate::regex_groups::Status::Optional)
+        } else if matches!(interner.get(ty), Type::Constant(Scalar::Nil)) {
+            Some(crate::regex_groups::Status::Never)
+        } else {
+            None
+        }
+    }
+
+    /// `RegexpFolding.frame_group_view` (regexp_folding.rb:143): the group
+    /// count the match edge recorded in `$~()`, or `None` when the pattern
+    /// was not read.
+    fn frame_group_count(&self, env: &TypeEnv, interner: &Interner) -> Option<usize> {
+        let count = env.get("$~()").copied()?;
+        match interner.get(count) {
+            Type::Constant(Scalar::Int(n)) if *n >= 0 => Some(*n as usize),
+            _ => None,
+        }
+    }
+
+    /// The type of `match[key]` on a match whose group count and statuses
+    /// `view` reads (`RegexpFolding.group_read_type`, regexp_folding.rb:162):
+    /// `String` when required, `nil` when never, `String | nil` when
+    /// optional; `None` keeps the RBS answer for an unknown group or a
+    /// negative index without a count. Index 0 is the whole match; a
+    /// negative index counts back from the last group; an index past the
+    /// last group reads nil (`String?`).
+    fn read_group_from_view(
+        &self,
+        view: GroupView,
+        key: ReadKey,
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        let count = match &view {
+            GroupView::Frame => self.frame_group_count(env, interner),
+            GroupView::Local(name) => crate::match_facts::local_group_count(env, name),
+        };
+        let resolved = match key {
+            ReadKey::Index(mut index) => {
+                if index.is_negative() {
+                    if let Some(count) = count {
+                        index += count as i64 + 1;
+                    }
+                }
+                if index == 0 {
+                    return Some(self.nominal_or_untyped("String", interner));
+                }
+                if index.is_negative() && count.is_none() {
+                    return None;
+                }
+                if index.is_negative() || count.is_some_and(|count| index > count as i64) {
+                    let string = self.nominal_or_untyped("String", interner);
+                    let nil = interner.nil();
+                    return Some(rigor_types::Algebra::union(interner, &[string, nil]));
+                }
+                crate::regex_groups::GroupKey::Index(index as usize)
+            }
+            ReadKey::Name(name) => crate::regex_groups::GroupKey::Name(name),
+        };
+        let status = match &view {
+            GroupView::Frame => {
+                let slot = match &resolved {
+                    crate::regex_groups::GroupKey::Index(index) => format!("$~[{index}]"),
+                    crate::regex_groups::GroupKey::Name(name) => format!("$~[{name}]"),
+                };
+                env.get(slot.as_str())
+                    .copied()
+                    .and_then(|ty| self.slot_status(interner, ty))
+            }
+            GroupView::Local(name) => {
+                crate::match_facts::local_group_status(env, name, &resolved)
+            }
+        };
+        match status {
+            Some(crate::regex_groups::Status::Required) => {
+                Some(self.nominal_or_untyped("String", interner))
+            }
+            Some(crate::regex_groups::Status::Never) => Some(interner.nil()),
+            Some(crate::regex_groups::Status::Optional) => {
+                let string = self.nominal_or_untyped("String", interner);
+                let nil = interner.nil();
+                Some(rigor_types::Algebra::union(interner, &[string, nil]))
+            }
+            None => None,
+        }
+    }
+
+    /// `MatchDataFolding.try_dispatch`'s `group_read`
+    /// (match_data_folding.rb:48/:83): a one-argument `match[key]` with a
+    /// constant Integer/String/Symbol key on a `MatchData` receiver whose
+    /// match is the frame's proven `$~` (`$~[key]`, `Regexp.last_match[key]`)
+    /// or a local whose binding records the matched pattern's group facts
+    /// (`m = str.match(re)`). Anywhere else, or for a group whose status the
+    /// walk does not know, returns `None` so the call keeps the RBS answer.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn match_data_group_read(
+        &self,
+        ast: &LoweredAst,
+        receiver: NodeId,
+        recv_ty: TypeId,
+        method: &str,
+        args: &[NodeId],
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> Option<TypeId> {
+        if method != "[]" || args.len() != 1 {
+            return None;
+        }
+        if !self.match_data_receiver(interner, recv_ty) {
+            return None;
+        }
+        let arg_ty = self.type_of(ast, args[0], env, interner);
+        let key = match interner.get(arg_ty) {
+            Type::Constant(Scalar::Int(n)) => ReadKey::Index(*n),
+            Type::Constant(Scalar::Sym(name)) => ReadKey::Name(name.clone()),
+            Type::Constant(Scalar::Str(name)) => ReadKey::Name(name.clone()),
+            _ => return None,
+        };
+        let nominal_match_data = self.is_nominal_class(interner, recv_ty, "MatchData");
+        let view = if self.last_match_read(ast, receiver, env, interner) {
+            let proven = env
+                .get("$~")
+                .copied()
+                .is_some_and(|ty| self.is_nominal_class(interner, ty, "MatchData"));
+            if proven {
+                Some(GroupView::Frame)
+            } else {
+                None
+            }
+        } else if nominal_match_data {
+            if let Node::LocalVariableRead { name, .. } = ast.get(receiver) {
+                if crate::match_facts::has_groups_known(env, name) {
+                    Some(GroupView::Local(name.clone()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(view) = view {
+            if let Some(ty) = self.read_group_from_view(view, key, env, interner) {
+                return Some(ty);
+            }
+        }
+        // The reference's `MatchDataFolding` returns nil (deferring to RBS)
+        // when the group status is unknown or no view exists; the RBS
+        // `(capture backref, ?nil) -> String` overload then answers `String`
+        // for a one-argument constant capture key on a non-nil MatchData.
+        Some(self.nominal_or_untyped("String", interner))
+    }
+
+    /// Whether `ty` is a `MatchData`, or a union of `MatchData` and `nil`
+    /// whose non-nil fragment keeps the RBS `MatchData#[]` answer.
+    fn match_data_receiver(&self, interner: &Interner, ty: TypeId) -> bool {
+        if self.is_nominal_class(interner, ty, "MatchData") {
+            return true;
+        }
+        let Type::Union(members) = interner.get(ty) else {
+            return false;
+        };
+        let mut saw_match_data = false;
+        let mut saw_nil = false;
+        for &member in members {
+            if self.is_nominal_class(interner, member, "MatchData") {
+                saw_match_data = true;
+            } else if matches!(interner.get(member), Type::Constant(Scalar::Nil))
+                || self.is_nominal_class(interner, member, "NilClass")
+            {
+                saw_nil = true;
+            } else {
+                return false;
+            }
+        }
+        saw_match_data && saw_nil
+    }
+
+    /// `MatchDataFolding.last_match_read?` (match_data_folding.rb:115): the
+    /// receiver expression reads the frame's current match — `$~`, or a
+    /// no-argument `Regexp.last_match` on the core `Regexp` class.
+    fn last_match_read(
+        &self,
+        ast: &LoweredAst,
+        receiver: NodeId,
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> bool {
+        match ast.get(receiver) {
+            Node::VariableRead { name, .. } => name == "$~",
+            Node::Call {
+                receiver: Some(inner),
+                method,
+                args,
+                has_block: false,
+                ..
+            } if method == "last_match" && args.is_empty() => {
+                let inner = *inner;
+                let ty = self.type_of(ast, inner, env, interner);
+                matches!(
+                    interner.get(ty),
+                    Type::Singleton(class) if self
+                        .index
+                        .class_name_for_id(*class)
+                        .or_else(|| self.source.class_name_for_id(*class))
+                        == Some("Regexp")
+                )
+            }
+            _ => false,
+        }
+    }
+
+    /// `RegexMatch.match_call_pattern` (regex_match.rb:465) for the lowered
+    /// call `call_id`: the pattern source and extended flag of a block-free
+    /// `str.match(re)` (`String#match` / `Symbol#match` on a receiver every
+    /// member of which is a String or a Symbol) or `re.match(str)`
+    /// (`Regexp#match`) with a literal regex and one or two plain positional
+    /// arguments, or `None`.
+    pub(crate) fn match_call_pattern_node(
+        &self,
+        ast: &LoweredAst,
+        call_id: NodeId,
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> Option<(String, bool)> {
+        let Node::Call {
+            receiver: Some(receiver),
+            method,
+            args,
+            has_block,
+            args_plain_positional,
+            ..
+        } = ast.get(call_id)
+        else {
+            return None;
+        };
+        let receiver = *receiver;
+        let method = method.clone();
+        let args = args.clone();
+        let has_block = *has_block;
+        let args_plain_positional = *args_plain_positional;
+        self.match_call_pattern_parts(
+            ast,
+            receiver,
+            &method,
+            &args,
+            args_plain_positional,
+            has_block,
+            env,
+            interner,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn match_call_pattern_parts(
+        &self,
+        ast: &LoweredAst,
+        receiver: NodeId,
+        method: &str,
+        args: &[NodeId],
+        args_plain_positional: bool,
+        has_block: bool,
+        env: &TypeEnv,
+        interner: &mut Interner,
+    ) -> Option<(String, bool)> {
+        if method != "match" || has_block || !args_plain_positional {
+            return None;
+        }
+        if !(1..=2).contains(&args.len()) {
+            return None;
+        }
+        if let Node::RegexpLit { source, extended, .. } = ast.get(receiver) {
+            return Some((source.clone(), *extended));
+        }
+        let receiver_ty = self.type_of(ast, receiver, env, interner);
+        if !self.string_or_symbol_receiver(interner, receiver_ty) {
+            return None;
+        }
+        match ast.get(args[0]) {
+            Node::RegexpLit { source, extended, .. } => Some((source.clone(), *extended)),
+            _ => None,
+        }
+    }
+
+    /// `RegexMatch.string_or_symbol_receiver?` (regex_match.rb:500): every
+    /// member of `ty` is a String or a Symbol.
+    fn string_or_symbol_receiver(&self, interner: &Interner, ty: TypeId) -> bool {
+        match interner.get(ty) {
+            Type::Union(members) => members
+                .iter()
+                .all(|&member| self.string_or_symbol_receiver(interner, member)),
+            Type::Refined { base, .. } => self.string_or_symbol_receiver(interner, *base),
+            Type::Constant(Scalar::Str(_) | Scalar::BrokenStr(_) | Scalar::Sym(_)) => true,
+            Type::Nominal { class, args } if args.is_empty() => matches!(
+                self.index
+                    .class_name_for_id(*class)
+                    .or_else(|| self.source.class_name_for_id(*class)),
+                Some("String" | "Symbol")
+            ),
+            _ => false,
+        }
     }
 
     /// `i.clamp(min, max)` on a bare `Integer` / `Float` receiver, the
