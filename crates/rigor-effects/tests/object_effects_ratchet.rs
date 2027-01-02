@@ -32,11 +32,14 @@ const PINNED: &[(&str, usize)] = &[
     ("crates/rigor-cli/src/sig_gen/module_function.rs", 1),
     ("crates/rigor-infer/src/block_call.rs", 7),
     ("crates/rigor-infer/src/call_dispatch.rs", 11),
+    // `StatementEvaluator#container_or_write_node?` spellings (#1521); not an
+    // object-effects projection, pinned as a reason row.
+    ("crates/rigor-infer/src/certainty_gate.rs", 1),
     ("crates/rigor-infer/src/const_resolver/nesting.rs", 1),
     ("crates/rigor-infer/src/dead.rs", 2),
     ("crates/rigor-infer/src/def_local_marks.rs", 2),
-    ("crates/rigor-infer/src/evaluator.rs", 6),
-    ("crates/rigor-infer/src/expr_type.rs", 13),
+    ("crates/rigor-infer/src/evaluator.rs", 8),
+    ("crates/rigor-infer/src/expr_type.rs", 15),
     ("crates/rigor-infer/src/flow_eval.rs", 6),
     // RemoverHolderScan REFLECTIVE_CALLS and the then/yield_self
     // receiver-result arm (#3838/#3848 alias floor): the reference spells
@@ -804,8 +807,8 @@ fn selector_literals_match_the_pinned_ratchet() {
         panic!("{message}");
     }
     assert!(changed.is_empty(), "selector-list ratchet moved: {changed:?}");
-    assert_eq!(total, 193, "the pinned ratchet total moved");
-    assert_eq!(measured.len(), 43, "the pinned ratchet file count moved");
+    assert_eq!(total, 198, "the pinned ratchet total moved");
+    assert_eq!(measured.len(), 44, "the pinned ratchet file count moved");
 }
 
 #[test]
