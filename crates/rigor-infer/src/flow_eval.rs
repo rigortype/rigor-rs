@@ -16,7 +16,7 @@ use crate::{
     closure_mutations, collect_flow_writes, indexed_flow_writes, join_flow_envs,
     qualify_self, toplevel_argument_floor, toplevel_mutations, toplevel_rebinds,
     widen_clause_entry, widen_flow_writes,
-    DefKind, TypeEnv, Typer,
+    DefKind, Scope, TypeEnv, Typer,
 };
 use crate::dead::DeadOp;
 use crate::flow_writes::{
@@ -856,7 +856,7 @@ impl<'i> Typer<'i> {
                 let (name, value, op) = (name.clone(), *value, op.clone());
                 let v_ty = self.type_of(ast, value, env, interner);
                 let new_ty = match env.get(name.as_str()).copied() {
-                    Some(entry) => self.op_write_result(ast, stmt, entry, &op, value, v_ty, env, interner),
+                    Some(entry) => self.op_write_result(ast, stmt, entry, &op, value, v_ty, env, interner, None),
                     None => interner.untyped(),
                 };
                 drop_indexed_narrowings(env, &name);
@@ -985,6 +985,7 @@ impl<'i> Typer<'i> {
     /// answer dispatches `a.<op>(v)` the way the reference's
     /// `dispatch_operator` does (rigor-rs#944).
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn op_write_result(
         &self,
         ast: &LoweredAst,
@@ -995,11 +996,41 @@ impl<'i> Typer<'i> {
         v_ty: TypeId,
         env: &TypeEnv,
         interner: &mut Interner,
+        scope: Option<&Scope>,
     ) -> TypeId {
         use rigor_parse::OpWriteKind;
         let untyped = interner.untyped();
         if matches!(interner.get(entry), Type::Dynamic(_)) {
             return untyped;
+        }
+        let proven = scope.is_some_and(|scope| {
+            crate::certainty_gate::old_value_proven(ast, site, scope, self, interner)
+        });
+        // `StatementEvaluator#compound_result_type`'s proven-old-value drop:
+        // a Constant entry whose falsey/truthy fragment is Bot and whose old
+        // value carries no doubt answers the surviving fragment (or the RHS
+        // alone for `&&=`), before the Dynamic-RHS decline below.
+        if proven && matches!(interner.get(entry), Type::Constant(_)) {
+            match op {
+                OpWriteKind::Or
+                    if crate::narrowing::narrow_falsey_is_bottom(
+                        Some(self),
+                        interner,
+                        entry,
+                    ) =>
+                {
+                    return self.narrow_truthy(entry, interner);
+                }
+                OpWriteKind::And => {
+                    if crate::narrowing::narrow_falsey_is_bottom(Some(self), interner, entry) {
+                        return v_ty;
+                    }
+                    if crate::narrowing::narrow_truthy_is_bottom(Some(self), interner, entry) {
+                        return self.narrow_falsey(entry, interner);
+                    }
+                }
+                _ => {}
+            }
         }
         if matches!(interner.get(v_ty), Type::Dynamic(_)) && !matches!(op, OpWriteKind::Operator(_)) {
             return untyped;
@@ -6806,7 +6837,7 @@ impl<'i> Typer<'i> {
                 );
                 let v_ty = self.type_of(ast, value, env, interner);
                 let new_ty = match entry_ty {
-                    Some(entry) => self.op_write_result(ast, id, entry, &op, value, v_ty, env, interner),
+                    Some(entry) => self.op_write_result(ast, id, entry, &op, value, v_ty, env, interner, None),
                     None => interner.untyped(),
                 };
                 drop_indexed_narrowings(env, &name);
@@ -8133,7 +8164,7 @@ impl<'i> Typer<'i> {
                 }
                 Node::LocalVariableOpWrite { name: n2, value, op, .. } if n2 == name => {
                     let v_ty = self.type_of(ast, *value, env, interner);
-                    let ty = self.op_write_result(ast, n, entry, op, *value, v_ty, env, interner);
+                    let ty = self.op_write_result(ast, n, entry, op, *value, v_ty, env, interner, None);
                     consider(wspan, ty);
                 }
                 Node::MultiWrite { targets, value, .. } => {
@@ -10313,7 +10344,7 @@ impl<'i> Typer<'i> {
                 let (name, value, op) = (name.clone(), *value, op.clone());
                 let v_ty = self.type_of(ast, value, env, interner);
                 let new_ty = match env.get(name.as_str()).copied() {
-                    Some(entry) => self.op_write_result(ast, id, entry, &op, value, v_ty, env, interner),
+                    Some(entry) => self.op_write_result(ast, id, entry, &op, value, v_ty, env, interner, None),
                     None => interner.untyped(),
                 };
                 drop_indexed_narrowings(env, &name);
@@ -10917,7 +10948,7 @@ impl<'i> Typer<'i> {
                 let (name, value, op) = (name.clone(), *value, op.clone());
                 let v_ty = self.type_of(ast, value, env, interner);
                 let new_ty = match env.get(name.as_str()).copied() {
-                    Some(entry) => self.op_write_result(ast, id, entry, &op, value, v_ty, env, interner),
+                    Some(entry) => self.op_write_result(ast, id, entry, &op, value, v_ty, env, interner, None),
                     None => interner.untyped(),
                 };
                 drop_indexed_narrowings(env, &name);

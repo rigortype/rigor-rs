@@ -5658,3 +5658,58 @@ fn self_substitute_keeps_the_gradual_top_4031() {
     let ty = typer.type_of(&ast, call, &env, &mut i);
     assert!(matches!(i.get(ty), Type::Tuple(_)));
 }
+
+/// v0.5.1 Phase 4.2 (#1521 / upstream #3957) — `dead_operand_proven?`: a
+/// proof-carrying declared call chain drops the unreachable operand, while a
+/// bare variable read of the same nominal type declines and keeps the union.
+#[test]
+fn logical_dead_operand_proof_chain_vs_bare_variable_read() {
+    let index = CoreIndex::new();
+    let string_class = index.class_id("String").expect("String");
+
+    let logical_of = |ast: &LoweredAst| {
+        ast.iter()
+            .find_map(|(id, n)| matches!(n, Node::Logical { .. }).then_some(id))
+            .expect("logical node")
+    };
+
+    // Proof-carrying call chain: `STDIN.fileno || "x"` answers the Integer
+    // alone (the outermost call is declared, every link a plain `.` call).
+    let ast = lower_src(b"STDIN.fileno || \"x\"\n");
+    let source = SourceIndex::build(&ast, &index);
+    let typer = Typer::with_source(&index, &source);
+    let mut interner = Interner::new();
+    let ty = typer.type_of(&ast, logical_of(&ast), &TypeEnv::new(), &mut interner);
+    assert!(
+        !matches!(
+            interner.get(ty),
+            Type::Union(members)
+                if members.iter().any(|&m| matches!(interner.get(m), Type::Constant(Scalar::Str(s)) if s == "x"))
+        ),
+        "proof-carrying chain drops the RHS: {}",
+        rigor_types::describe(&interner, ty)
+    );
+    assert!(
+        !matches!(interner.get(ty), Type::Dynamic(_)),
+        "proof-carrying chain resolves a concrete type: {}",
+        rigor_types::describe(&interner, ty)
+    );
+
+    // Bare variable read: `s || "x"` keeps the RHS union.
+    let ast = lower_src(b"s = nil\ns || \"x\"\n");
+    let source = SourceIndex::build(&ast, &index);
+    let typer = Typer::with_source(&index, &source);
+    let mut interner = Interner::new();
+    let string = interner.intern(Type::Nominal {
+        class: string_class,
+        args: vec![],
+    });
+    let mut env = TypeEnv::new();
+    env.insert(std::rc::Rc::from("s"), string);
+    let ty = typer.type_of(&ast, logical_of(&ast), &env, &mut interner);
+    assert!(
+        matches!(interner.get(ty), Type::Union(members) if members.iter().any(|&m| matches!(interner.get(m), Type::Constant(Scalar::Str(s)) if s == "x"))),
+        "bare variable read keeps the RHS: {:?}",
+        interner.get(ty)
+    );
+}

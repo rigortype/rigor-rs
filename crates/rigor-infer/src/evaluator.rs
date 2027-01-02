@@ -1467,6 +1467,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                     rhs,
                     &env,
                     self.interner,
+                    Some(scope),
                 );
                 (result, rebind_preserving_decline(&post_rhs, &name, result))
             }
@@ -6665,11 +6666,13 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         }
 
         // A dead RHS is still evaluated and its scope still joins; only its
-        // value is omitted (`:4407-4410`).
-        let mut result_type = skipped_type;
-        if !self.right_operand_dead(node, left_type, is_and) {
-            result_type = combinator_union(self.interner, result_type, right_type);
-        }
+        // value is omitted (`:4407-4410`). `dead_operand_side` picks the
+        // proven operand, else the two fragments join.
+        let result_type = match self.dead_operand_side(left, left_type, &left_scope, is_and) {
+            Some(crate::certainty_gate::DeadOperandSide::Left) => skipped_type,
+            Some(crate::certainty_gate::DeadOperandSide::Right) => right_type,
+            None => combinator_union(self.interner, skipped_type, right_type),
+        };
         let joined_scope = left_scope.join_with_nil_injection(&right_scope, self.interner);
         let joined_scope = self.untyped_rejoin(&joined_scope, &left_scope, &[right]);
         if !edges {
@@ -6965,15 +6968,131 @@ impl<'a, 'i> Evaluator<'a, 'i> {
         bindings
     }
 
-    /// `right_operand_dead?` (:4473) minus the optimistic-origin veto (a side
-    /// table S11 owns). Only a genuine Constant left decides, not a Nominal.
-    fn right_operand_dead(&mut self, node: NodeId, left_type: TypeId, is_and: bool) -> bool {
-        let Type::Constant(scalar) = self.interner.get(left_type) else {
+    /// `StatementEvaluator#dead_operand_side` (:4719-4741): the operand the
+    /// left type alone proves supplies the value, only when the left carries
+    /// no doubt (`:any_doubt`) and its proof rides on the operand itself
+    /// (a genuine Constant or a proof-carrying call chain, never a bare
+    /// variable read).
+    fn dead_operand_side(
+        &mut self,
+        left: NodeId,
+        left_type: TypeId,
+        left_scope: &Scope,
+        is_and: bool,
+    ) -> Option<crate::certainty_gate::DeadOperandSide> {
+        let side = crate::certainty_gate::operand_side_by_type(
+            is_and,
+            left_type,
+            self.typer,
+            self.interner,
+        )?;
+        if crate::certainty_gate::doubtful(
+            self.ast,
+            left,
+            left_scope,
+            crate::certainty_gate::DeclinesOn::AnyDoubt,
+            self.typer,
+            self.interner,
+        ) {
+            return None;
+        }
+        if !self.dead_operand_proven(left, left_type, left_scope) {
+            return None;
+        }
+        Some(side)
+    }
+
+    /// `StatementEvaluator#dead_operand_proven?`: a genuine Constant left
+    /// type is proof; otherwise the left must be a proof-carrying call chain,
+    /// with a bare variable read excluded.
+    fn dead_operand_proven(
+        &mut self,
+        left: NodeId,
+        left_type: TypeId,
+        scope: &Scope,
+    ) -> bool {
+        if matches!(self.interner.get(left_type), Type::Constant(_)) {
+            return true;
+        }
+        if crate::certainty_gate::bare_variable_read(self.ast, left) {
+            return false;
+        }
+        self.proof_carrying_call(left, scope)
+    }
+
+    /// `StatementEvaluator#proof_carrying_call?`: every link a plain `.` call
+    /// with an explicit receiver, the outermost declared in RBS (core, stdlib,
+    /// gem or project `sig/`), every method unanswered by `NilClass`, and the
+    /// bottom neither a container literal nor a write.
+    fn proof_carrying_call(&mut self, node: NodeId, scope: &Scope) -> bool {
+        let Some(mut current) = crate::certainty_gate::unwrap_value_node(self.ast, node) else {
             return false;
         };
-        let truthy = !matches!(scalar, Scalar::Nil | Scalar::Bool(false));
-        self.defer(node, DeferredKind::OptimisticOriginVeto);
-        if is_and { !truthy } else { truthy }
+        let Node::Call {
+            receiver: Some(receiver),
+            method,
+            has_block,
+            ..
+        } = self.ast.get(current).clone()
+        else {
+            return false;
+        };
+        if crate::certainty_gate::setter_call_name(&method)
+            || matches!(method.as_str(), "fetch" | "store")
+            || (has_block && matches!(method.as_str(), "delete" | "class_eval" | "module_exec"))
+        {
+            return false;
+        }
+        let receiver_type = crate::narrowing::type_of_in_scope(
+            self.ast,
+            self.typer,
+            receiver,
+            scope,
+            self.interner,
+        );
+        let Some((class_name, singleton)) = crate::certainty_gate::receiver_class_and_side(
+            self.typer,
+            self.interner,
+            receiver_type,
+        ) else {
+            return false;
+        };
+        if singleton && method == "new" {
+            return false;
+        }
+        if !crate::certainty_gate::declared_call_on(
+            self.typer,
+            &class_name,
+            singleton,
+            &method,
+        ) {
+            return false;
+        }
+        loop {
+            let Node::Call {
+                receiver,
+                method,
+                safe_nav,
+                ..
+            } = self.ast.get(current).clone()
+            else {
+                break;
+            };
+            let Some(receiver) = receiver else {
+                return false;
+            };
+            if safe_nav {
+                return false;
+            }
+            if crate::certainty_gate::nil_answers_for_proof(self.typer, &method) {
+                return false;
+            }
+            let Some(next) = crate::certainty_gate::unwrap_value_node(self.ast, receiver) else {
+                return false;
+            };
+            current = next;
+        }
+        !crate::certainty_gate::container_or_write_node(self.ast, current)
     }
 
     /// The stable local/ivar root of a receiver node.
@@ -7104,6 +7223,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
                     value_ty,
                     &env,
                     self.interner,
+                    Some(&scope),
                 )
             }
         };
@@ -8045,6 +8165,7 @@ impl<'a, 'i> Evaluator<'a, 'i> {
             rhs,
             &env,
             self.interner,
+            Some(scope),
         );
         let mut post = rebind_variable(&post_rhs, &write.name, result);
         if write.name.starts_with('@') && !write.name.starts_with("@@") {
@@ -11075,6 +11196,60 @@ end
         assert!(
             has_constant_str(&interner, x, "s"),
             "the sigilled op-write binds its result: {:?}",
+            interner.get(x)
+        );
+    }
+
+    /// v0.5.1 Phase 4.2 (#1521 / upstream #3957) —
+    /// `StatementEvaluator#compound_result_type`: a proven Constant old value
+    /// whose falsey fragment is Bot answers the narrowed current on `||=`.
+    #[test]
+    fn local_or_write_proven_constant_answers_old_value() {
+        let (interner, _ast, evaluation) = evaluate_source("x = 1\nx ||= \"s\"\n");
+        let x = local_type(&evaluation, "x").expect("x bound");
+        assert!(
+            matches!(interner.get(x), Type::Constant(Scalar::Int(1))),
+            "proven ||= answers the old value alone: {:?}",
+            interner.get(x)
+        );
+    }
+
+    /// The `&&=` twin: a proven Constant old value with a Bot truthy
+    /// fragment answers the falsey fragment (`nil`), not `nil | rhs`.
+    #[test]
+    fn local_and_write_proven_falsey_constant_answers_old_value() {
+        let (interner, _ast, evaluation) = evaluate_source("x = nil\nx &&= \"s\"\n");
+        let x = local_type(&evaluation, "x").expect("x bound");
+        assert!(
+            matches!(interner.get(x), Type::Constant(Scalar::Nil)),
+            "proven &&= answers the falsey old value alone: {:?}",
+            interner.get(x)
+        );
+    }
+
+    /// A proven Constant old value whose falsey fragment is Bot answers the
+    /// RHS alone on `&&=`.
+    #[test]
+    fn local_and_write_proven_truthy_constant_answers_rhs() {
+        let (interner, _ast, evaluation) = evaluate_source("x = 1\nx &&= \"s\"\n");
+        let x = local_type(&evaluation, "x").expect("x bound");
+        assert!(
+            matches!(interner.get(x), Type::Constant(Scalar::Str(s)) if s == "s"),
+            "proven &&= answers the RHS alone: {:?}",
+            interner.get(x)
+        );
+    }
+
+    /// An optimistic old binding is not proven: the `||=` keeps the RHS in
+    /// the answer (the `H[k] || k` control).
+    #[test]
+    fn local_or_write_optimistic_old_value_keeps_the_rhs() {
+        let (interner, _ast, evaluation) =
+            evaluate_source("h = { a: 1, b: 1 }\nk = gets\nx = h[k]\nx ||= \"s\"\n");
+        let x = local_type(&evaluation, "x").expect("x bound");
+        assert!(
+            !matches!(interner.get(x), Type::Constant(Scalar::Int(1))),
+            "an optimistic old value must not drop the RHS: {:?}",
             interner.get(x)
         );
     }
