@@ -1,0 +1,103 @@
+{
+  "fixture": "harness/corpus/210_method_type_var_shadowing.rb",
+  "diagnostics": [
+    {
+      "rule": "call.undefined-method",
+      "line": 8,
+      "column": 42,
+      "severity": "error",
+      "message": "undefined method `nope' for \"s\""
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 9,
+      "column": 34,
+      "severity": "error",
+      "message": "undefined method `nope' for 1.5"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 15,
+      "column": 23,
+      "severity": "error",
+      "message": "undefined method `nope' for Integer"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 19,
+      "column": 29,
+      "severity": "error",
+      "message": "undefined method `nope' for [\"s\", Symbol]"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 20,
+      "column": 34,
+      "severity": "error",
+      "message": "undefined method `nope' for Symbol"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 21,
+      "column": 41,
+      "severity": "error",
+      "message": "undefined method `nope' for \"s\""
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 22,
+      "column": 40,
+      "severity": "error",
+      "message": "undefined method `nope' for 1.5"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 32,
+      "column": 31,
+      "severity": "error",
+      "message": "undefined method `nope' for 5 | 6"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 33,
+      "column": 26,
+      "severity": "error",
+      "message": "undefined method `nope' for Integer"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 37,
+      "column": 50,
+      "severity": "error",
+      "message": "undefined method `nope' for Enumerator[[Dynamic[top], Dynamic[top]], Dynamic[top]]"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 38,
+      "column": 49,
+      "severity": "error",
+      "message": "undefined method `nope' for Enumerator[[[Symbol, Dynamic[top]], Dynamic[top]], Dynamic[top]]"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 39,
+      "column": 50,
+      "severity": "error",
+      "message": "undefined method `nope' for Enumerator[[[Symbol, Dynamic[top]], Dynamic[top]], Dynamic[top]]"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 43,
+      "column": 38,
+      "severity": "error",
+      "message": "undefined method `nope' for \"s\""
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 44,
+      "column": 27,
+      "severity": "error",
+      "message": "undefined method `nope' for Integer"
+    }
+  ]
+}

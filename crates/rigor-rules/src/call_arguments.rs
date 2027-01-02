@@ -10,6 +10,7 @@ use crate::{
     catalog, concrete_class_name, render_receiver, Diagnostic, ScopedEnv, Severity,
     CALL_ARGUMENT_TYPE_MISMATCH, CALL_WRONG_ARITY,
 };
+use crate::driver::RefineRegion;
 
 /// Apply `call.wrong-arity` to a single call with a receiver.
 ///
@@ -327,11 +328,13 @@ fn render_tos_level(t: &RetainedParamType, level: usize) -> String {
                 )
             }
         }
-        // `Interface#to_s` prints the bare `_Name` (interfaces are never
-        // namespaced) with its args in brackets — `_Each[::Integer]`.
+        // `Interface#to_s` prints the absolute name `::_Name` with its args in
+        // brackets — `::_Each[::Integer]`; `render_retained_param` strips the
+        // one leading `::` of the whole label.
         RetainedParamType::Interface(name, args) => {
+            let name = format!("::{}", name.strip_prefix("::").unwrap_or(name));
             if args.is_empty() {
-                name.to_string()
+                name
             } else {
                 format!(
                     "{name}[{}]",
@@ -1466,10 +1469,12 @@ struct AtmMismatch {
 /// The single-overload channel (reference `first_argument_mismatch` /
 /// `single_argument_mismatch`): per positional arg with a matching param, a pure
 /// `nil` arg the param rejects (alias-aware `param_admits_nil`) OR a non-nil arg
-/// a FAITHFUL param provably rejects.
+/// a FAITHFUL param provably rejects OR (issue #1522, upstream #3597) a
+/// non-nil arg a project-authored interface parameter refuses.
 #[allow(clippy::too_many_arguments)]
 fn single_overload_mismatch(
     ov: &OverloadSignature,
+    method: &str,
     args: &[NodeId],
     ast: &LoweredAst,
     scoped: &ScopedEnv,
@@ -1477,6 +1482,7 @@ fn single_overload_mismatch(
     interner: &mut Interner,
     index: &CoreIndex,
     source: &rigor_infer::SourceIndex,
+    regions: &[(usize, usize, RefineRegion)],
 ) -> Option<AtmMismatch> {
     if !argument_check_eligible(ov) {
         return None;
@@ -1524,10 +1530,9 @@ fn single_overload_mismatch(
         if arg_is_dynamic_or_top(interner, arg_ty) {
             continue;
         }
-        if !is_faithful_param(param) {
-            continue;
-        }
-        if faithful_param_rejects_arg(interner, index, source, arg_ty, param) {
+        if is_faithful_param(param)
+            && faithful_param_rejects_arg(interner, index, source, arg_ty, param)
+        {
             return Some(AtmMismatch {
                 arg,
                 param_name,
@@ -1539,8 +1544,199 @@ fn single_overload_mismatch(
                 actual: arg_ty,
             });
         }
+        if !is_coerce_dispatch_method(method) {
+            if let Some(mismatch) = interface_param_mismatch(
+                param, param_name, arg, &arg_env, arg_ty, ast, typer, interner, index, source,
+                regions,
+            ) {
+                return Some(mismatch);
+            }
+        }
     }
     None
+}
+
+/// Whether the written parameter type names an interface and every interface
+/// it names is project-authored (reference `project_interfaces_only`, #3597):
+/// `Some(true)` for a project interface alone, optional or as a union member
+/// (with non-interface members ignored), `Some(false)` when it names a
+/// non-project interface, `None` when it names no interface at all. An alias
+/// is not expanded — a parameter written as one (`string`, `int`) is #3591's.
+fn project_interfaces_only(index: &CoreIndex, t: &RetainedParamType) -> Option<bool> {
+    match t {
+        RetainedParamType::Interface(name, _) => Some(index.project_authored_interface(name)),
+        RetainedParamType::Optional(inner) => project_interfaces_only(index, inner),
+        RetainedParamType::Union(members) => {
+            let mut found = None;
+            for member in members {
+                match project_interfaces_only(index, member) {
+                    Some(false) => return Some(false),
+                    Some(true) => found = Some(true),
+                    None => {}
+                }
+            }
+            found
+        }
+        _ => None,
+    }
+}
+
+/// The reference `without_nil`: `T?` as `T`, and a union without its `nil`
+/// member (recursively). The nil member is retained as `Other("nil")` by
+/// [`retained_param_type`].
+fn without_nil(t: &RetainedParamType) -> RetainedParamType {
+    match t {
+        RetainedParamType::Optional(inner) => without_nil(inner),
+        RetainedParamType::Union(members) => RetainedParamType::Union(
+            members
+                .iter()
+                .filter(|m| !matches!(m, RetainedParamType::Other(s) if s == "nil"))
+                .map(without_nil)
+                .collect(),
+        ),
+        _ => t.clone(),
+    }
+}
+
+/// Whether `t` names an interface, directly or through a union, optional or
+/// alias expansion — the multi-overload parameters routed through the
+/// site-aware `reports_call?` predicate. Every other parameter shape keeps the
+/// existing class-name acceptance walk.
+fn mentions_interface(index: &CoreIndex, t: &RetainedParamType, depth: usize) -> bool {
+    match t {
+        RetainedParamType::Interface(..) => true,
+        RetainedParamType::Optional(inner) => mentions_interface(index, inner, depth),
+        RetainedParamType::Union(members) => {
+            members.iter().any(|m| mentions_interface(index, m, depth))
+        }
+        RetainedParamType::Alias(name, args) if depth < 8 => expand_alias(name, args, index)
+            .is_some_and(|expanded| mentions_interface(index, &expanded, depth + 1)),
+        _ => false,
+    }
+}
+
+/// One argument site for the interface acceptance walk: the argument node,
+/// its type, the environment it is read from, and the per-file refinement
+/// regions the synthetic `reports_call?` question consults.
+struct InterfaceSite<'a, 'i> {
+    ast: &'a LoweredAst,
+    arg: NodeId,
+    arg_env: &'a rigor_infer::TypeEnv,
+    arg_ty: rigor_types::TypeId,
+    typer: &'a Typer<'i>,
+    interner: &'a mut Interner,
+    index: &'a CoreIndex,
+    source: &'a rigor_infer::SourceIndex,
+    regions: &'a [(usize, usize, RefineRegion)],
+}
+
+impl InterfaceSite<'_, '_> {
+    /// The reference `rbs_type_accepts_arg?` (#3597): an interface refuses the
+    /// argument only when `call.undefined-method` would itself report one of
+    /// the interface's methods called on it here; a class instance keeps the
+    /// translated acceptance walk; a union accepts when any member accepts; an
+    /// alias expands; every other shape admits conservatively.
+    fn accepts(&mut self, param: &RetainedParamType) -> bool {
+        match param {
+            RetainedParamType::Union(members) => members.iter().any(|m| self.accepts(m)),
+            RetainedParamType::Alias(name, args) => match expand_alias(name, args, self.index) {
+                Some(expanded) => self.accepts(&expanded),
+                None => true,
+            },
+            RetainedParamType::ClassInstance(..) => !faithful_param_rejects_arg(
+                &*self.interner,
+                self.index,
+                self.source,
+                self.arg_ty,
+                param,
+            ),
+            RetainedParamType::Interface(name, _) => self.interface_accepts(name),
+            _ => true,
+        }
+    }
+
+    /// The reference `interface_accepts_arg?`: the interface's flattened
+    /// required methods; an unresolvable or empty interface admits. Accepts
+    /// when no method would be reported by `call.undefined-method`.
+    fn interface_accepts(&mut self, name: &str) -> bool {
+        let methods: Vec<&'static str> = self
+            .index
+            .interface_methods(name)
+            .unwrap_or(&[])
+            .to_vec();
+        if methods.is_empty() {
+            return true;
+        }
+        for method in methods {
+            if crate::reports_call(
+                self.ast,
+                self.arg,
+                method,
+                self.arg_env,
+                self.typer,
+                self.interner,
+                self.index,
+                self.regions,
+            ) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// The reference `interface_param_mismatch` (#3597) — the single-overload
+/// non-nil channel for a parameter written as a project-authored interface,
+/// alone, optional or in a union (not an alias). Asked after the faithful
+/// acceptance walk; a pure `nil` argument is the nil channel's. The expected
+/// label is the written parameter type (`overload_param_expected_label([param])`).
+#[allow(clippy::too_many_arguments)]
+fn interface_param_mismatch(
+    param: &RetainedParamType,
+    param_name: Option<&'static str>,
+    arg: NodeId,
+    arg_env: &rigor_infer::TypeEnv,
+    arg_ty: rigor_types::TypeId,
+    ast: &LoweredAst,
+    typer: &Typer,
+    interner: &mut Interner,
+    index: &CoreIndex,
+    source: &rigor_infer::SourceIndex,
+    regions: &[(usize, usize, RefineRegion)],
+) -> Option<AtmMismatch> {
+    if project_interfaces_only(index, param) != Some(true) {
+        return None;
+    }
+    if stub_typed_param(index, param, 0) {
+        return None;
+    }
+    if arg_is_pure_nil(interner, index, source, arg_ty) {
+        return None;
+    }
+    // `non_nil_arg_overload_mismatch` with one checked parameter: a union,
+    // class object or class no RBS declares declines outright.
+    single_concrete_arg_class(interner, index, source, arg_ty)?;
+    let checked = without_nil(param);
+    let mut site = InterfaceSite {
+        ast,
+        arg,
+        arg_env,
+        arg_ty,
+        typer,
+        interner,
+        index,
+        source,
+        regions,
+    };
+    if site.accepts(&checked) {
+        return None;
+    }
+    Some(AtmMismatch {
+        arg,
+        param_name,
+        expected: render_retained_param(param),
+        actual: arg_ty,
+    })
 }
 
 /// The multi-overload channel (reference `multi_overload_argument_mismatch`,
@@ -1559,6 +1755,7 @@ fn multi_overload_mismatch(
     interner: &mut Interner,
     index: &CoreIndex,
     source: &rigor_infer::SourceIndex,
+    regions: &[(usize, usize, RefineRegion)],
 ) -> Option<AtmMismatch> {
     if !overloads.iter().all(argument_check_eligible) {
         return None;
@@ -1610,10 +1807,38 @@ fn multi_overload_mismatch(
             else {
                 continue;
             };
-            if params
-                .iter()
-                .any(|p| index.param_accepts_arg_class(p, &class_name))
+            // `param_accepts_arg_class?` -> `rbs_type_accepts_arg?`: the
+            // interface arm goes through the same `reports_call?` predicate as
+            // the single-overload channel (#3597), so its exemptions apply
+            // here too (project `def`s, `method_missing`, refinements, …).
+            // Parameters that name no interface keep the existing class-name
+            // acceptance walk unchanged.
+            let mut accepted = false;
             {
+                let mut site = InterfaceSite {
+                    ast,
+                    arg,
+                    arg_env: &arg_env,
+                    arg_ty,
+                    typer,
+                    interner,
+                    index,
+                    source,
+                    regions,
+                };
+                for param in &params {
+                    let accepts = if mentions_interface(index, param, 0) {
+                        site.accepts(param)
+                    } else {
+                        index.param_accepts_arg_class(param, &class_name)
+                    };
+                    if accepts {
+                        accepted = true;
+                        break;
+                    }
+                }
+            }
+            if accepted {
                 continue;
             }
             return Some(AtmMismatch {
@@ -1654,6 +1879,7 @@ pub(crate) fn check_argument_type_mismatch(
     typer: &Typer,
     interner: &mut Interner,
     index: &CoreIndex,
+    regions: &[(usize, usize, RefineRegion)],
 ) -> Option<Diagnostic> {
     if is_universal_equality_method(method) {
         return None;
@@ -1721,10 +1947,12 @@ pub(crate) fn check_argument_type_mismatch(
     }
 
     let mismatch = if overloads.len() == 1 {
-        single_overload_mismatch(&overloads[0], args, ast, scoped, typer, interner, index, source)
+        single_overload_mismatch(
+            &overloads[0], method, args, ast, scoped, typer, interner, index, source, regions,
+        )
     } else {
         multi_overload_mismatch(
-            &overloads, method, args, ast, scoped, typer, interner, index, source,
+            &overloads, method, args, ast, scoped, typer, interner, index, source, regions,
         )
     }?;
 

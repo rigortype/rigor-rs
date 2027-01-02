@@ -108,6 +108,9 @@ mod rbs_tuple_witness_tests;
 mod overload_type_args_1361_tests;
 
 #[cfg(test)]
+mod method_type_var_shadowing_1517_tests;
+
+#[cfg(test)]
 mod explicit_self_1394_tests;
 #[cfg(test)]
 mod explicit_self_1403_tests;
@@ -121,3 +124,6 @@ mod self_object_cond_1405_tests;
 
 #[cfg(test)]
 mod inline_rbs_1465_tests;
+
+#[cfg(test)]
+mod interface_argument_1522_tests;

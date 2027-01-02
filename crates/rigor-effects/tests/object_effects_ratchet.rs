@@ -73,6 +73,9 @@ const PINNED: &[(&str, usize)] = &[
     ("crates/rigor-infer/src/unmodelled_use.rs", 2),
     ("crates/rigor-infer/src/version_guard.rs", 2),
     ("crates/rigor-parse/src/ast/ancestry_facts.rs", 8),
+    // rebound-block-self eval names (#3698); not an object-effects
+    // projection, pinned as a reason row.
+    ("crates/rigor-parse/src/ast/constants.rs", 1),
     ("crates/rigor-parse/src/ast/element_mutation.rs", 1),
     // Mixin include/extend/prepend / reflective names (#1478); not an
     // object-effects projection, pinned as a reason row.
@@ -807,8 +810,8 @@ fn selector_literals_match_the_pinned_ratchet() {
         panic!("{message}");
     }
     assert!(changed.is_empty(), "selector-list ratchet moved: {changed:?}");
-    assert_eq!(total, 198, "the pinned ratchet total moved");
-    assert_eq!(measured.len(), 44, "the pinned ratchet file count moved");
+    assert_eq!(total, 199, "the pinned ratchet total moved");
+    assert_eq!(measured.len(), 45, "the pinned ratchet file count moved");
 }
 
 #[test]

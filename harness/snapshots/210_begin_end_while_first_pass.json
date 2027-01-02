@@ -1,0 +1,47 @@
+{
+  "fixture": "harness/corpus/210_begin_end_while_first_pass.rb",
+  "diagnostics": [
+    {
+      "rule": "call.possible-nil-receiver",
+      "line": 12,
+      "column": 5,
+      "severity": "error",
+      "message": "possible nil receiver: `succ' is undefined on NilClass"
+    },
+    {
+      "rule": "call.possible-nil-receiver",
+      "line": 20,
+      "column": 7,
+      "severity": "error",
+      "message": "possible nil receiver: `upcase' is undefined on NilClass"
+    },
+    {
+      "rule": "call.possible-nil-receiver",
+      "line": 34,
+      "column": 7,
+      "severity": "error",
+      "message": "possible nil receiver: `succ' is undefined on NilClass"
+    },
+    {
+      "rule": "call.possible-nil-receiver",
+      "line": 42,
+      "column": 9,
+      "severity": "error",
+      "message": "possible nil receiver: `upcase' is undefined on NilClass"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 26,
+      "column": 5,
+      "severity": "error",
+      "message": "undefined method `upcase' for 1"
+    },
+    {
+      "rule": "call.undefined-method",
+      "line": 69,
+      "column": 3,
+      "severity": "error",
+      "message": "undefined method `frob_endless' for \"s\""
+    }
+  ]
+}

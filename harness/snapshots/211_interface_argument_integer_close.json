@@ -1,0 +1,19 @@
+{
+  "fixture": "harness/corpus/211_interface_argument_integer_close.rb",
+  "diagnostics": [
+    {
+      "rule": "call.argument-type-mismatch",
+      "line": 12,
+      "column": 17,
+      "severity": "error",
+      "message": "argument type mismatch at `shut' on Window: expected _Closable, got Object"
+    },
+    {
+      "rule": "call.argument-type-mismatch",
+      "line": 13,
+      "column": 21,
+      "severity": "error",
+      "message": "argument type mismatch at `take_str' on Window: expected String, got 1"
+    }
+  ]
+}

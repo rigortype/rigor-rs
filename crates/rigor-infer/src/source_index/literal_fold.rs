@@ -505,7 +505,15 @@ impl SourceIndex {
                     // declared on a sibling include or the class itself. The
                     // first definer's own definition does not contain that
                     // continuation, so select from the receiver's merged list.
-                    let answered = if core.has_project_overload_continuation(qual, method) {
+                    // rigor-rs#1517: a project-sig receiver's layer-substituted
+                    // overloads are written in the RECEIVER's class parameters
+                    // (`include M[T]`, `< Base[Integer]`), so the receiver class
+                    // is the one whose type arguments bind them.
+                    let receiver_project_sig = core.is_project_sig_class(qual)
+                        || core.is_qualified_project_sig_class(qual);
+                    let answered = if receiver_project_sig
+                        || core.has_project_overload_continuation(qual, method)
+                    {
                         qual
                     } else {
                         definer

@@ -11,6 +11,7 @@ use crate::{
     catalog, render_receiver, Diagnostic, Severity, CALL_POSSIBLE_NIL_RECEIVER,
     CALL_UNDEFINED_METHOD,
 };
+use crate::driver::{refinement_declined, RefineRegion, PRIME_INTEGER_METHODS};
 
 /// The reference `concrete_class_name` answer for a receiver type: `Constant`
 /// projects only its eight `CONSTANT_CLASSES` scalars (`Regexp`, `Set`,
@@ -333,6 +334,71 @@ fn undefined_method_message(
 /// instances — for chained RETURN inference and `X.new` identity — but it is
 /// never a *witnessing* surface for this rule. Honouring that boundary is the
 /// keystone that keeps real project code (incl. Rails models) false-positive-free.
+/// Issue #1522 (upstream #3597) — the `call.undefined-method` answer for a
+/// call the source does not write: `UndefinedMethod.reports_call?` asked of
+/// the synthetic `<argument>.<method>` call (`RequiredCall`: no arguments,
+/// not `&.`, location = the receiver's). `call.argument-type-mismatch` asks
+/// it whether an argument's class lacks a method an interface parameter
+/// requires, so the interface rule reports only where this rule would.
+///
+/// Reuses [`check_call`]'s full exemption ladder and the driver's post-pass
+/// declines (`refinement_declined`, `require "prime"`, the project's
+/// Object-mixin). The reference's `plugin_member_possible?` asks whether a
+/// plugin `dynamic_return` rule body or a synthetic-method check may answer
+/// the method on this receiver; the port has no rule body for a synthetic
+/// call node and no such check dispatch, so `plugin_member_possible?` is
+/// treated as false.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reports_call(
+    ast: &LoweredAst,
+    receiver: rigor_parse::NodeId,
+    method: &str,
+    env: &rigor_infer::TypeEnv,
+    typer: &Typer,
+    interner: &mut Interner,
+    index: &CoreIndex,
+    regions: &[(usize, usize, RefineRegion)],
+) -> bool {
+    // `finding_for` yields for a receiver with no single concrete class (a
+    // union), and `reports_call?`'s block answers false there. A union of one
+    // class's literals still collapses to that class, as in `check_call`.
+    let recv_ty = typer.type_of(ast, receiver, env, interner);
+    let collapsed = single_class_literal_union(interner, index, typer, recv_ty);
+    if matches!(interner.get(collapsed), Type::Union(_)) {
+        return false;
+    }
+    // `lexical_sites.singleton_local_def?`: `def o.m`, `o.extend(M)` etc. on
+    // the argument's local; the driver asks this before `check_call`.
+    let span = ast.get(receiver).span();
+    if let rigor_parse::Node::LocalVariableRead { name, .. } = ast.get(receiver) {
+        if ast.ancestry_facts().singleton_locals.holds(name, method, span.0) {
+            return false;
+        }
+    }
+    let Some(diag) = check_call(
+        ast, receiver, method, span, false, env, typer, interner, index,
+    ) else {
+        return false;
+    };
+    let source = typer.source();
+    if refinement_declined(index, source, regions, &diag) {
+        return false;
+    }
+    if source.requires_vendored_feature("prime")
+        && diag
+            .method_name
+            .as_deref()
+            .is_some_and(|m| PRIME_INTEGER_METHODS.contains(&m))
+    {
+        return false;
+    }
+    if source.object_mixin_may_define(index, method, true) {
+        return false;
+    }
+    // `plugin_member_possible?` is treated as false (see rustdoc above).
+    true
+}
+
 // too_many_arguments: a rule-check fn threading the full typing context (ast, receiver,
 // span, env, typer, interner, index); bundling into a struct would obscure the call sites.
 #[allow(clippy::too_many_arguments)]

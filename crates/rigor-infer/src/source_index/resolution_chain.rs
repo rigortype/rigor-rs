@@ -99,6 +99,12 @@ pub(crate) struct AncestryIndex {
     instance_method_missing_owners: HashSet<String>,
     /// Per owner, its direct mixin statements in order: `(prepend?, group)`.
     groups: HashMap<String, Vec<(bool, Vec<String>)>>,
+    /// Upstream v0.5.1 (#3698, `MixinAccumulator::BOUND` side): per owner,
+    /// the first segments of the constant references a bound mixin argument
+    /// was rewritten to ([`AncestryFacts::bound_mixins`]). The cross-file
+    /// guard (`guard_bound_mixins`) declines an owner's include side when
+    /// the project declares a nested name with one of these last segments.
+    bound_roots: HashMap<String, Vec<String>>,
     /// Per owner, EVERY recorded instance mixin edge in write order —
     /// [`AncestryFacts::written_mixins`]'s fold: positioned statements,
     /// unpositioned named edges and receiver-form edges interleaved, the
@@ -309,6 +315,16 @@ impl AncestryIndex {
         for (owner, prepend, names) in &facts.direct_mixins {
             self.groups.entry(owner.clone()).or_default().push((*prepend, names.clone()));
         }
+        for (owners, roots) in &facts.bound_mixins {
+            for owner in owners {
+                let list = self.bound_roots.entry(owner.clone()).or_default();
+                for root in roots {
+                    if !list.contains(root) {
+                        list.push(root.clone());
+                    }
+                }
+            }
+        }
         for m in &facts.written_mixins {
             if m.receiver_form {
                 // `eval_constant_receiver_prefix`: the receiver resolves to
@@ -341,6 +357,29 @@ impl AncestryIndex {
         for q in declared {
             if seen.insert(q) {
                 *self.decl_files.entry(q.to_string()).or_insert(0) += 1;
+            }
+        }
+    }
+
+    /// Upstream v0.5.1 (#3698's review) — `MixinConstantArguments.guard`
+    /// (`scope_indexer.rb:6822-6824`): an owner whose bound mixin argument
+    /// names a first segment the project declares nested anywhere below the
+    /// top level lists the unnamed markers on its include side, declining the
+    /// rewrite (Ruby's lookup may read that nested declaration instead).
+    pub(crate) fn guard_bound_mixins(&mut self, nested_segments: &HashSet<String>) {
+        let mut tainted: Vec<String> = self
+            .bound_roots
+            .iter()
+            .filter(|(_, roots)| roots.iter().any(|root| nested_segments.contains(root)))
+            .map(|(owner, _)| owner.clone())
+            .collect();
+        tainted.sort();
+        for owner in tainted {
+            let list = self.include_listed.entry(owner).or_default();
+            for marker in [MIXIN_WILDCARD, MIXIN_UNNAMED] {
+                if !list.iter().any(|n| n == marker) {
+                    list.push(marker.to_string());
+                }
             }
         }
     }

@@ -3664,3 +3664,166 @@ fn k5_ladder_nested_string_under_rooted_header() {
         Some("Rooted::String")
     );
 }
+
+
+#[test]
+fn mixin_constant_arguments_expand_the_override_includes_table() {
+    let core = CoreIndex::new();
+    let (_a, idx) = build_one(
+        b"module Helper; def help = 1; end\nclass Inc\n  HELPER = Helper\n  include HELPER\n  def m = help.upcase\nend\n",
+        &core,
+    );
+    assert_eq!(
+        idx.override_classes.get("Inc").unwrap().includes,
+        vec!["Helper".to_string()]
+    );
+    assert_eq!(idx.override_ancestor_names("Inc"), vec!["Helper".to_string()]);
+    assert!(!idx.unnamed_mixin_on_chain("Inc"));
+}
+
+#[test]
+fn mixin_constant_arguments_guard_declines_a_nested_first_segment() {
+    let core = CoreIndex::new();
+    let a = lower_src(
+        b"module Helper; def help = 1; end\nclass Inc\n  HELPER = Helper\n  include HELPER\n  def m = help.upcase\nend\n",
+    );
+    let top = lower_src(b"module Helper2; end\n");
+    let nested = lower_src(b"module Inc; class Helper; end; end\n");
+    let nested_write = lower_src(b"module Other; Helper = 1; end\n");
+
+    let ok = SourceIndex::build_project(&[&a, &top], &core);
+    assert!(!ok.unnamed_mixin_on_chain("Inc"));
+    assert_eq!(ok.override_ancestor_names("Inc"), vec!["Helper".to_string()]);
+
+    let guarded = SourceIndex::build_project(&[&a, &nested], &core);
+    assert!(guarded.unnamed_mixin_on_chain("Inc"));
+
+    let guarded_write = SourceIndex::build_project(&[&a, &nested_write], &core);
+    assert!(guarded_write.unnamed_mixin_on_chain("Inc"));
+
+    // Upstream #3698's review — the reference names `self::X = …` through
+    // the rebound self (`Foo.class_eval { … }` → `Foo::X`, meta-new blocks →
+    // `K::X`, `define_method` / dynamic receiver → `*::X`); every nested
+    // shape guards the bound root, while the top-level, `Object.class_eval`
+    // and `class << self` keys stay bare and leave the rewrite live.
+    for (label, src) in [
+        ("class_eval", b"class Foo; end\nFoo.class_eval { self::Helper = 1 }\n".as_slice()),
+        ("module_eval", b"class Foo; end\nFoo.module_eval { self::Helper = 1 }\n".as_slice()),
+        ("class_exec", b"class Foo; end\nFoo.class_exec { self::Helper = 1 }\n".as_slice()),
+        ("module_exec", b"class Foo; end\nFoo.module_exec { self::Helper = 1 }\n".as_slice()),
+        ("instance_eval", b"class Foo; end\nFoo.instance_eval { self::Helper = 1 }\n".as_slice()),
+        ("instance_exec", b"class Foo; end\nFoo.instance_exec { self::Helper = 1 }\n".as_slice()),
+        ("meta-new Class", b"K = Class.new { self::Helper = 1 }\n".as_slice()),
+        ("meta-new Module", b"K = Module.new { self::Helper = 1 }\n".as_slice()),
+        ("meta-new Struct", b"K = Struct.new(:x) { self::Helper = 1 }\n".as_slice()),
+        ("meta-new freeze", b"K = Class.new { self::Helper = 1 }.freeze\n".as_slice()),
+        ("or-write meta-new", b"K ||= Class.new { self::Helper = 1 }\n".as_slice()),
+        ("define_method", b"define_method(:x) { self::Helper = 1 }\n".as_slice()),
+        ("dynamic eval", b"foo = Object.new\nfoo.class_eval { self::Helper = 1 }\n".as_slice()),
+    ] {
+        let b = lower_src(src);
+        let idx = SourceIndex::build_project(&[&a, &b], &core);
+        assert!(idx.unnamed_mixin_on_chain("Inc"), "{label} must guard");
+    }
+    for (label, src) in [
+        ("top-level self::", b"self::Helper = 1\n".as_slice()),
+        ("Object.class_eval", b"Object.class_eval { self::Helper = 1 }\n".as_slice()),
+        (
+            "class << self",
+            b"class Foo; class << self; self::Helper = 1; end; end\n".as_slice(),
+        ),
+        (
+            "bare meta-new under class << self",
+            b"class << self\n  K = Class.new { self::Helper = 1 }\nend\n".as_slice(),
+        ),
+        (
+            "self:: under class << self",
+            b"class << self\n  self::Helper = 1\nend\n".as_slice(),
+        ),
+        (
+            "self::A:: under class << self",
+            b"class << self\n  self::A::Helper = 1\nend\n".as_slice(),
+        ),
+    ] {
+        let b = lower_src(src);
+        let idx = SourceIndex::build_project(&[&a, &b], &core);
+        assert!(!idx.unnamed_mixin_on_chain("Inc"), "{label} must stay live");
+    }
+
+    // Round-2 review X family: a NAMED rebound self inside `class << self`
+    // still names a nested key (`Foo::Helper` / `K::Helper`), while an
+    // opaque bare meta-new stays un-nested.
+    for (label, src) in [
+        (
+            "class_eval in singleton body",
+            b"class Foo; end\nclass << self\n  Foo.class_eval { self::Helper = 1 }\nend\n"
+                .as_slice(),
+        ),
+        (
+            "multi-segment tail in singleton body",
+            b"class Foo; end\nclass << self\n  Foo.class_eval { self::A::Helper = 1 }\nend\n"
+                .as_slice(),
+        ),
+        (
+            "rooted meta-new path in singleton body",
+            b"class << self\n  ::K = Class.new { self::Helper = 1 }\nend\n".as_slice(),
+        ),
+        (
+            "constant meta-new path in singleton body",
+            b"class << self\n  C::K = Class.new { self::Helper = 1 }\nend\n".as_slice(),
+        ),
+        (
+            "or-write in singleton class_eval",
+            b"class Foo; end\nclass << self\n  Foo.class_eval { self::Helper ||= 1 }\nend\n"
+                .as_slice(),
+        ),
+        (
+            "instance_eval in singleton body",
+            b"class Foo; end\nclass << self\n  Foo.instance_eval { self::Helper = 1 }\nend\n"
+                .as_slice(),
+        ),
+        (
+            "frozen rooted meta-new in singleton body",
+            b"class << self\n  ::K = Class.new { self::Helper = 1 }.freeze\nend\n".as_slice(),
+        ),
+        (
+            "nested class_eval in singleton body",
+            b"class Foo; end\nclass << self\n  Foo.class_eval { self::Bar.class_eval { self::Helper = 1 } }\nend\n"
+                .as_slice(),
+        ),
+    ] {
+        let b = lower_src(src);
+        let idx = SourceIndex::build_project(&[&a, &b], &core);
+        assert!(idx.unnamed_mixin_on_chain("Inc"), "{label} must guard");
+    }
+
+    // Receiver-form include/prepend owners enter the reference's
+    // `class_sources` (`includes.keys`), so a bound root matching their last
+    // segment guards the rewrite; `extend` is not an include owner.
+    let root_b = lower_src(
+        b"module B; def help = 1; end\nclass Inc\n  H = B\n  include H\n  def m = help.upcase\nend\n",
+    );
+    for (label, src) in [
+        ("receiver include", b"module M; end\nA::B.include(M)\n".as_slice()),
+        ("receiver prepend", b"module M; end\nA::B.prepend(M)\n".as_slice()),
+        (
+            "receiver send include",
+            b"module M; end\nA::B.send(:include, M)\n".as_slice(),
+        ),
+        (
+            "receiver send prepend",
+            b"module M; end\nA::B.send(:prepend, M)\n".as_slice(),
+        ),
+        (
+            "receiver class_eval include",
+            b"module M; end\nclass A; end\nA::B.class_eval { include M }\n".as_slice(),
+        ),
+    ] {
+        let b = lower_src(src);
+        let idx = SourceIndex::build_project(&[&root_b, &b], &core);
+        assert!(idx.unnamed_mixin_on_chain("Inc"), "{label} must guard");
+    }
+    let receiver_extend = lower_src(b"module M; end\nA::B.extend(M)\n");
+    let idx = SourceIndex::build_project(&[&root_b, &receiver_extend], &core);
+    assert!(!idx.unnamed_mixin_on_chain("Inc"), "extend is not an include owner");
+}
